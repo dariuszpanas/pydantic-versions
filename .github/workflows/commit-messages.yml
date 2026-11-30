@@ -38,7 +38,7 @@ jobs:
           git cat-file -e "${PR_BASE_SHA}^{commit}"
 
       - name: Validate PR title and commits with YAGA
-        uses: dariuszpanas/yaga@2648f832d4e61cf7f7fc721156fff02e54e01cc3 # v0.5.0
+        uses: dariuszpanas/yaga@51f81c2eecc9c318d35cf159142bad76fff5f51c # v0.6.0
         with:
           check: commit
           trusted-config: .yaga.toml
