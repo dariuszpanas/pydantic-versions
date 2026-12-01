@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Upgraded YAGA tooling, policies (`required-version = ">=0.7.0"`), and the
+  pinned `Commit Messages` GitHub Action to Rust-based YAGA 0.7.0, removing the
+  `<0.6.0` upper bound and updating trusted-config policy tests for the native
+  Action entry point.
 - Updated the development tools to YAGA 0.5.0, using its unified GitHub
   Action, explicit policy compatibility bounds, and strict policy schema
   validation in local, CI, and release checks.
