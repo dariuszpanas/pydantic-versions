@@ -209,7 +209,7 @@ def test_ci_isolates_policy_tooling_from_runtime_compatibility_tests() -> None:
     workflow = (PROJECT_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     groups = pyproject["dependency-groups"]
-    assert groups["policy"] == ["yaga-cli>=0.5.0,<0.6.0"]
+    assert groups["policy"] == ["yaga-cli>=0.7.0"]
     assert not any(requirement.startswith("yaga-cli") for requirement in groups["dev"])
     assert pyproject["tool"]["uv"]["default-groups"] == ["dev", "policy"]
 

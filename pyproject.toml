@@ -61,7 +61,7 @@ dev = [
     "zensical>=0.0.42",
     "twine>=7.0.0",
 ]
-policy = ["yaga-cli>=0.5.0,<0.6.0"]
+policy = ["yaga-cli>=0.7.0"]
 
 [tool.uv]
 required-version = ">=0.12.23"

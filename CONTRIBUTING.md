@@ -42,7 +42,7 @@ To use a compatible uv without changing a global installation, run
   (`RANGE=origin/main...HEAD`). This checks paths, not test effectiveness.
 
 Repository policy lives in `.yaga/checks/repository.toml` and the referenced
-`.yaga/*-policy.toml` files. These policies and `.yaga.toml` require YAGA 0.5.x,
+`.yaga/*-policy.toml` files. These policies and `.yaga.toml` require YAGA `>=0.7.0`,
 matching the locked development dependency. Run
 `uv run --frozen yaga policy check --strict` to validate their schemas and reject
 deprecated versions. The repository plan uses schema version 2; the individual
@@ -145,9 +145,12 @@ guidance; YAGA does not enforce section names or interpret validation claims.
 Small changes may use a short explanatory body. Record actual results and keep
 multiple independent validation commands in separate Markdown list items.
 
-The required `Commit Messages` workflow uses YAGA 0.5.0's root Action
+The required `Commit Messages` workflow uses YAGA 0.7.0's root Action
 (`dariuszpanas/yaga@<audited-commit-sha>`, default `check: commit`) with
-`trusted-config: .yaga.toml`. It reads committed default-branch policy and
+`trusted-config: .yaga.toml`. Because GitHub blocks `pull_request_target` on
+public repositories by default starting December 2, 2026, repository Actions
+settings retain an explicit active event policy allowing `pull_request_target`
+for `.github/workflows/commit-messages.yml`. It reads committed default-branch policy and
 validates the PR title plus every commit in the exact PR range. It fetches PR
 objects without executing PR code. The opt-in Dependabot exemption applies to
 individual commits after checking event identity, complete Git history,
