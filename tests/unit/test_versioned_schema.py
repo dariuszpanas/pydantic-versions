@@ -778,6 +778,94 @@ def test_nested_patched_instance_and_factory_defaults_use_the_historical_child()
     }
 
 
+@pytest.mark.parametrize("field", ["children", "frozen_children"])
+def test_nested_set_defaults_reject_members_that_collapse_during_projection(field: str) -> None:
+    class Child(BaseModel, frozen=True):
+        name: str
+        number: int = 0
+
+    members = {Child(name="private-name", number=1), Child(name="private-name", number=2)}
+
+    class Parent(BaseModel):
+        children: set[Child] = members if field == "children" else set()
+        frozen_children: frozenset[Child] = (
+            frozenset(members) if field == "frozen_children" else frozenset()
+        )
+
+    child = SchemaFamily(
+        model=Child,
+        name="set_default_child",
+        versions=(SchemaVersion("1", patches=(field_removed("number"),)), SchemaVersion("2")),
+    )
+    family = SchemaFamily(
+        model=Parent,
+        name="set_default_parent",
+        versions=(SchemaVersion("1"), SchemaVersion("2")),
+        nested=(
+            NestedFamily("children", child, matching_labels()),
+            NestedFamily("frozen_children", child, matching_labels()),
+        ),
+    )
+
+    with pytest.raises(UnsupportedWireModelError, match="cannot preserve set cardinality") as error:
+        family.compile()
+    assert repr(field) in str(error.value)
+    assert "version '1'" in str(error.value)
+    assert "private-name" not in str(error.value)
+    with pytest.raises(UnsupportedWireModelError):
+        family.defaults_for(version="1")
+    with pytest.raises(UnsupportedWireModelError):
+        family.validate({}, version="1")
+    with pytest.raises(UnsupportedWireModelError):
+        family.dump(version="1", data=Parent())
+
+
+def test_nested_defaults_preserve_distinct_set_members_and_sequence_order() -> None:
+    calls: list[str] = []
+
+    def make_label() -> str:
+        calls.append("label")
+        return "default"
+
+    class Child(BaseModel, frozen=True):
+        number: int
+
+    members = [Child(number=2), Child(number=1), Child(number=2)]
+
+    class Parent(BaseModel):
+        children: set[Child] = set(members)
+        frozen_children: frozenset[Child] = frozenset(members)
+        ordered: list[Child] = members
+        label: str = Field(default_factory=make_label)
+
+    child = SchemaFamily(
+        model=Child,
+        name="distinct_default_child",
+        versions=(SchemaVersion("1", patches=(field_renamed("number", "n"),)), SchemaVersion("2")),
+    )
+    family = SchemaFamily(
+        model=Parent,
+        name="distinct_default_parent",
+        versions=(SchemaVersion("1"), SchemaVersion("2")),
+        nested=tuple(
+            NestedFamily(name, child, matching_labels())
+            for name in ("children", "frozen_children", "ordered")
+        ),
+    ).compile()
+    assert calls == []
+
+    defaults = family.defaults_for(version="1")
+    assert calls == ["label"]
+    current = family.validate({}, version="1").current_model
+    assert current.children == set(members)
+    assert current.frozen_children == frozenset(members)
+    assert current.ordered == members
+    for document in (defaults, family.dump(version="1", data=current)):
+        for key in ("children", "frozen_children"):
+            assert sorted(item["n"] for item in document[key]) == [1, 2]
+        assert document["ordered"] == [{"n": 2}, {"n": 1}, {"n": 2}]
+
+
 def test_opaque_nested_child_factory_is_rejected_without_execution() -> None:
     factory_events: list[str] = []
 

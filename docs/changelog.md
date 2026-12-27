@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Updated the typing suppressions in Pydantic test fixtures for the rule
   names used by ty 0.0.103.
+- Reject nested `set` and `frozenset` defaults during compilation when
+  projecting a version would silently merge distinct members. This also
+  protects validation when the input omits the field.
 - Repaired grouped Dependabot updates for ty 0.0.97 and Pydantic 2.14.2, and
   audit the complete locked dependency graph without resolving the local
   project again through YAGA.

@@ -1109,7 +1109,14 @@ def _project_nested_default_member(
             )
             for item in value
         ]
-        return original_origin(items)
+        projected = original_origin(items)
+        if original_origin in (set, frozenset) and len(projected) != len(items):
+            _raise_unsupported(
+                owner,
+                f"nested default at path {field_path!r} for version {version!r} "
+                "cannot preserve set cardinality",
+            )
+        return projected
     if original_origin is tuple and target_origin is tuple:
         source_arguments = get_args(original)
         target_arguments = get_args(target)
