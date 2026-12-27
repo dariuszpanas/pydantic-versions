@@ -340,6 +340,17 @@ structural changes produce an `exact` plan; removing a current field produces a
 unavailable, so the method raises `IrreversibleTransitionError` instead of
 returning that candidate.
 
+When every downgrade on a route is implicit, the render plan also checks
+whether an explicit historical model ignores current wire fields or excludes
+them unconditionally from ordinary serialization. Each dropped field adds a
+`lossy` projection step at its current field name. Validation aliases count as
+input locations. Fields excluded from the current wire model and extras
+retained by the target do not count as removals. The check is structural.
+It cannot predict conditional exclusions or the output of a custom model
+serializer. These inferred steps appear only in render plans. The inventory
+continues to describe declared patches, and custom downgrades retain their
+declared semantics.
+
 Every parent edge whose child-version mapping changes has one `nested` step per
 declared path, in declaration order and immediately before the owning parent
 step. The child labels appear as that step's source and target versions, while

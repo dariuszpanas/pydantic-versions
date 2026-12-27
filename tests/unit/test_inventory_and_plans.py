@@ -11,7 +11,15 @@ from threading import Barrier
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import AliasPath, BaseModel, ConfigDict, Field, create_model
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    create_model,
+    model_serializer,
+)
 
 from pydantic_versions import (
     ConversionPlan,
@@ -487,6 +495,172 @@ def test_render_plan_reverses_edges_then_projects_and_marks_removal_lossy() -> N
     assert all(step.operation == "render" for step in plan.steps)
     assert all(step.direction == "downgrade" for step in plan.steps)
     assert all(not step.conditional for step in plan.steps)
+
+
+def test_fields_ignored_by_explicit_body_are_reported_only_in_render_plans() -> None:
+    class Current(BaseModel):
+        name: str
+        enabled: bool = False
+        retries: int = 0
+
+    class Legacy(BaseModel):
+        name: str
+
+    def family_for(body: type[BaseModel]) -> SchemaFamily[Current]:
+        return SchemaFamily(
+            model=Current,
+            name="feature",
+            versions=(SchemaVersion("1", wire_model=body), SchemaVersion("2"), SchemaVersion("3")),
+        )
+
+    family = family_for(Legacy)
+    original = Current(name="deploy", enabled=True, retries=4)
+    payload = family.dump(data=original, version="1")
+    assert payload == {"name": "deploy", "schema_version": "1"}
+    assert family.validate(payload).current_model == Current(name="deploy")
+
+    plan = family.plan_render("1")
+    assert plan.semantics == "lossy"
+    assert tuple(map(_step_signature, plan.steps)) == (
+        ("current_validation", "3", "3", "$", "not_applicable"),
+        ("implicit_identity", "3", "2", "$", "exact"),
+        ("implicit_identity", "2", "1", "$", "exact"),
+        ("projection", "1", "1", "enabled", "lossy"),
+        ("projection", "1", "1", "retries", "lossy"),
+        ("metadata", "1", "1", "schema_version", "not_applicable"),
+        ("wire_validation", "1", "1", "$", "not_applicable"),
+        ("serialization", "1", "1", "$", "not_applicable"),
+    )
+    complete = family_for(Current)
+    assert tuple(step for step in plan.steps if step.kind != "projection") == (
+        complete.plan_render("1").steps
+    )
+    assert family.describe() == complete.describe()
+    assert family.plan_validation("1") == complete.plan_validation("1")
+    assert family.plan_render("2") == complete.plan_render("2")
+
+
+def test_explicit_target_respects_aliases_and_current_exclusions() -> None:
+    class Current(BaseModel):
+        enabled: bool
+        retries: int
+        internal: int = Field(0, exclude=True)
+        private: int = Field(0, exclude_if=lambda value: value == 0)
+
+    class Legacy(BaseModel):
+        active: bool = Field(validation_alias=AliasChoices("flag", "enabled"))
+        attempts: int = Field(alias="retries")
+
+    family = SchemaFamily(
+        model=Current,
+        name="aliased_feature",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+        version_metadata=None,
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert family.dump(data={"enabled": True, "retries": 4}, version="1") == {
+        "active": True,
+        "retries": 4,
+    }
+
+
+def test_explicit_target_preserves_allowed_extras() -> None:
+    class Legacy(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        value: int
+
+    family = SchemaFamily(
+        model=NestedRouteChild,
+        name="extensible_feature",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert family.dump(data=NestedRouteChild(), version="1")["internal"] == "current"
+
+
+def test_explicit_target_exclusions_are_distinct_from_preserved_extras() -> None:
+    class Legacy(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        value: int = Field(exclude=True)
+
+    class WithSerializer(Legacy):
+        @model_serializer
+        def serialize(self) -> dict[str, Any]:
+            return {"value": self.value, **(self.model_extra or {})}
+
+    family = SchemaFamily(
+        model=NestedRouteChild,
+        name="excluded_feature",
+        versions=(
+            SchemaVersion("1", wire_model=Legacy),
+            SchemaVersion("2", wire_model=WithSerializer),
+            SchemaVersion("3"),
+        ),
+        version_metadata=VersionMetadata(("meta", "version")),
+    )
+    plan = family.plan_render("1")
+    assert plan.semantics == "lossy"
+    assert [step.schema_path for step in plan.steps if step.semantics == "lossy"] == ["value"]
+    assert family.dump(data=NestedRouteChild(), version="1") == {
+        "internal": "current",
+        "meta": {"version": "1"},
+    }
+    assert family.plan_render("2").semantics == "exact"
+    assert family.dump(data=NestedRouteChild(), version="2") == {
+        "value": 1,
+        "internal": "current",
+        "meta": {"version": "2"},
+    }
+
+
+def test_custom_downgrade_owns_explicit_target_semantics_across_identity_edges() -> None:
+    class Legacy(BaseModel):
+        text: str
+
+    calls = []
+
+    def downgrade(data: dict[str, Any]) -> dict[str, Any]:
+        calls.append("downgrade")
+        return {"text": f"{data['value']}:{data['internal']}"}
+
+    family = SchemaFamily(
+        model=NestedRouteChild,
+        name="encoded_feature",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2"), SchemaVersion("3")),
+        transitions=(
+            VersionTransition("2", "3", downgrade=downgrade, downgrade_semantics="exact"),
+        ),
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert calls == []
+    assert family.dump(data=NestedRouteChild(), version="1")["text"] == "1:current"
+
+
+def test_explicit_field_loss_propagates_to_conditional_nested_steps() -> None:
+    class Legacy(BaseModel):
+        value: int
+
+    child = SchemaFamily(
+        model=NestedRouteChild,
+        name="explicit_child",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+    )
+
+    class Parent(BaseModel):
+        child: NestedRouteChild | None = None
+
+    parent = SchemaFamily(
+        model=Parent,
+        name="explicit_parent",
+        versions=(SchemaVersion("1"), SchemaVersion("2")),
+        nested=(NestedFamily("child", child, matching_labels()),),
+    )
+    assert parent.dump(data=Parent(child=NestedRouteChild()), version="1")["child"] == {"value": 1}
+    plan = parent.plan_render("1")
+    assert plan.semantics == "lossy"
+    nested = next(step for step in plan.steps if step.kind == "nested")
+    assert nested.conditional
+    assert _step_signature(nested) == ("nested", "2", "1", "$.child", "lossy")
 
 
 def test_render_plan_is_exact_for_rename_only_and_current_targets() -> None:
