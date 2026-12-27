@@ -4,6 +4,8 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import BaseModel
+
 from pydantic_versions._compiler import (
     _CompiledDecoratorNestedFamily,
     _CompiledFamily,
@@ -14,7 +16,7 @@ from pydantic_versions._compiler import (
     _stable_digest,
 )
 from pydantic_versions._runtime_versioning import _alias_paths
-from pydantic_versions._wire_contract import _model_has_model_serializer
+from pydantic_versions._wire_contract import _first_defining_class, _model_has_model_serializer
 from pydantic_versions.declarations import VersionPath
 from pydantic_versions.exceptions import SchemaCompilationError
 from pydantic_versions.inspection import (
@@ -30,8 +32,6 @@ from pydantic_versions.inspection import (
 )
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
-
     from pydantic_versions.family import SchemaFamily
 
 _ROOT_PATH = "$"
@@ -303,6 +303,11 @@ def _render_projections(
         return _describe_version(target).projections
     if any(edge.downgrade_kind != "implicit_identity" for edge in route):
         # A custom downgrade can encode multiple current fields in a single target field.
+        return ()
+    schema_owner = _first_defining_class(explicit_body, "__get_pydantic_core_schema__")
+    if schema_owner is not None and schema_owner is not BaseModel:
+        # A direct or inherited core schema hook can replace both validation
+        # and serialization. Declared fields alone cannot prove a removal.
         return ()
 
     # A computed property can expose an excluded field. A whole-model input

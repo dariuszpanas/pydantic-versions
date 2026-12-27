@@ -349,10 +349,13 @@ retained by the target do not count as removals.
 
 This structural check accounts for computed fields that expose an excluded
 value under a matching output name. Whole-model input hooks can also route
-an undeclared key to a matching output. Planning never executes these hooks,
-computed properties or serializers. Test actual round trips when application
-code determines the values or keys emitted. Inferred steps appear only in
-render plans. The inventory continues to describe declared patches, and custom
+an undeclared key to a matching output. The check skips field-loss inference
+for an explicit body that defines or inherits a custom
+`__get_pydantic_core_schema__` hook, since it can replace both validation and
+serialization. Planning never invokes validators, computed properties or
+serializers to infer loss. Test actual round trips when application code
+determines the values or keys emitted. Inferred steps appear only in render
+plans. The inventory continues to describe declared patches, and custom
 downgrades retain their declared semantics.
 
 Every parent edge whose child-version mapping changes has one `nested` step per

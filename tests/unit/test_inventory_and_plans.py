@@ -22,6 +22,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic_core import core_schema
 
 from pydantic_versions import (
     ConversionPlan,
@@ -691,6 +692,50 @@ def test_explicit_body_can_remap_input_before_ignoring_extras(custom_output: boo
         name="remapped_input",
         versions=(
             SchemaVersion("1", wire_model=CustomOutput if custom_output else Legacy),
+            SchemaVersion("2"),
+        ),
+        version_metadata=None,
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert calls == []
+    assert family.dump(data=NestedPlanChild(value=9), version="1") == {"value": 9}
+    assert calls == [9]
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_explicit_core_schema_hook_owns_input_and_output(inherited: bool) -> None:
+    calls: list[int] = []
+
+    def remap(data: dict[str, Any]) -> dict[str, Any]:
+        calls.append(data["value"])
+        return {"stored": data["value"]}
+
+    class Legacy(BaseModel):
+        stored: int = Field(serialization_alias="value")
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+            return core_schema.no_info_before_validator_function(
+                remap,
+                handler(source),
+                serialization=(
+                    core_schema.plain_serializer_function_ser_schema(
+                        lambda instance: {"value": instance.stored},
+                        return_schema=core_schema.dict_schema(),
+                    )
+                    if inherited
+                    else None
+                ),
+            )
+
+    class Inherited(Legacy):
+        stored: int = Field(exclude=True)
+
+    family = SchemaFamily(
+        model=NestedPlanChild,
+        name="core_schema_input",
+        versions=(
+            SchemaVersion("1", wire_model=Inherited if inherited else Legacy),
             SchemaVersion("2"),
         ),
         version_metadata=None,
