@@ -272,6 +272,14 @@ aliases are likewise rejected instead of being weakened or executed. Untyped
 `extra` behavior and JSON-serializable static schema metadata declared directly
 on a field remain supported.
 
+When a model-instance default contains another nested family, each generated
+level projects the supplied fields using its own version mapping. For example,
+if a default branch contains a leaf with `value=15` and the mapped leaf version
+names that field `amount`, the generated JSON Schema and `defaults_for()` both
+show `amount=15`. Omitting the branch during validation restores `value=15`
+on the current model. Compilation rejects a projection that would need to
+call an application default factory to build a nested instance.
+
 For a nested `set` or `frozenset` default, distinct members must stay distinct
 in every projected version. For example, removing the only field that
 distinguishes two children would silently drop one child whenever the parent

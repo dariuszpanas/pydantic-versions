@@ -1247,7 +1247,7 @@ def _project_child_default_value(
     owner: SchemaFamily[Any],
     version: str,
 ) -> BaseModel:
-    if not isinstance(value, source_model):  # pragma: no cover - narrowed by the caller
+    if not isinstance(value, source_model):
         _raise_unsupported(owner, "a projected nested default changed type unexpectedly")
     fields_set = value.model_fields_set
     payload = {
@@ -1256,11 +1256,34 @@ def _project_child_default_value(
         if name in source_model.model_fields and name in value.__dict__
     }
 
-    target_version = child._compiled_family().version(version)
+    compiled = child._compiled_family()
+    target_version = compiled.version(version)
     projected = _to_version_names(target_version, payload)
     projected = {
         name: item for name, item in projected.items() if name in target_model.model_fields
     }
+    # A generated child owns a fresh set of routes, rooted at its current
+    # Python names. Project each supplied subtree once, even when several
+    # declarations share a wrapper. Explicit bodies own their own shapes.
+    if target_version.wire_model_kind != "explicit":
+        roots = dict.fromkeys(
+            route.path[0] for route in (*compiled.nested, *compiled.decorator_nested)
+        )
+        for name in roots:
+            target_name = target_version.projection.field(name).version_name
+            if target_name is None or target_name not in projected:
+                continue
+            projected[target_name] = _project_nested_default_member(
+                projected[target_name],
+                original_annotation=source_model.model_fields[name].annotation,
+                version_annotation=target_model.model_fields[target_name].annotation,
+                owner=child,
+                nested=compiled.nested,
+                decorator_nested=compiled.decorator_nested,
+                field_path=(name,),
+                used_nested=set(),
+                version=version,
+            )
     safe_factory_fields: set[str] = set()
     metadata = child.version_metadata
     if metadata is not None and metadata.owner == "model":

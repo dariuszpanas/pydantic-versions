@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   historical bodies. Raw input still follows Pydantic's alias policy.
 
 ### Fixed
+- Project model-instance defaults through each nested family's mapped
+  version. Omitted input, rendered defaults and JSON Schema now preserve
+  values under historical field names even several levels deep.
 - Compilation now raises `UnsupportedWireModelError` when a historical rename
   or any component of a family-owned metadata path starts with `_`. Pydantic
   could silently omit those fields. Use a public field with an alias to keep
