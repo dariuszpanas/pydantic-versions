@@ -31,6 +31,7 @@ from pydantic_versions._runtime_render import (
     _CARRIER_UNWRAP_CHANGE,
     _ENUM_BRIDGE_CHANGE,
     _ENUM_UNION_CHANGE,
+    _NATIVE_DEFAULT_CHANGE,
     _OPAQUE_HASH_CHANGE,
     _STRUCTURAL_CHANGE,
     _authoritative_core_config,
@@ -286,9 +287,11 @@ def _build_canonical_validation_schema(
             guard_collections=guard_collections,
             instrument_applications=instrument_applications,
             canonical_names=canonical_names,
+            local_names=False,
         ),
     )
-    if not instrument_applications and changes & _ENUM_UNION_CHANGE:
+    local_names = bool(changes & _NATIVE_DEFAULT_CHANGE)
+    if local_names or (not instrument_applications and changes & _ENUM_UNION_CHANGE):
         schema, changes = _build_adapted_validation_schema(
             model,
             family_name=family_name,
@@ -296,12 +299,21 @@ def _build_canonical_validation_schema(
             schema_transform=partial(
                 _canonical_validation_schema_transform,
                 guard_collections=guard_collections,
-                instrument_applications=True,
+                instrument_applications=instrument_applications
+                or bool(changes & _ENUM_UNION_CHANGE),
                 canonical_names=canonical_names,
+                local_names=local_names,
             ),
         )
     if changes:
         _ensure_canonical_validation_supported(model)
+    if local_names:
+        # Scope by-name acceptance to the canonical field lookups. A global
+        # by_name=True override would also populate raw defaults by name.
+        # Run the complete model in one Pydantic frame so strictness, sibling
+        # data and smart-union selection all retain their native behavior.
+        validator = SchemaValidator(schema, config=_authoritative_core_config(model))
+        schema = core_schema.no_info_plain_validator_function(validator.validate_python)
     return schema, changes
 
 
@@ -331,16 +343,17 @@ def _canonical_validation_schema_transform(
     guard_collections: bool,
     instrument_applications: bool,
     canonical_names: bool,
+    local_names: bool,
 ) -> tuple[dict[str, Any], int]:
     """Add only canonical-input bridges local to authoritative schema nodes."""
     schema_type = schema.get("type")
     if canonical_names:
         if schema_type in ("model-fields", "typed-dict"):
-            if _protect_canonical_names(schema["fields"]):
+            if _protect_canonical_names(schema["fields"], local_names=local_names):
                 return schema, _STRUCTURAL_CHANGE | _ALIAS_CHANGE
         elif schema_type == "dataclass-args":
             fields = {field["name"]: field for field in schema["fields"]}
-            if _protect_canonical_names(fields):
+            if _protect_canonical_names(fields, local_names=local_names):
                 return schema, _STRUCTURAL_CHANGE | _ALIAS_CHANGE
     if allow_enum_bridges and schema_type == "function-after":
         enum_values = _enum_values(schema)
@@ -438,7 +451,7 @@ def _canonical_validation_schema_transform(
     return schema, 0
 
 
-def _protect_canonical_names(fields: dict[str, Any]) -> bool:
+def _protect_canonical_names(fields: dict[str, Any], *, local_names: bool) -> bool:
     """Keep a validated field's value out of other alias lookups.
 
     Pydantic still tries aliases first with by_name=True. Only edit the
@@ -456,7 +469,9 @@ def _protect_canonical_names(fields: dict[str, Any]) -> bool:
         else:
             paths = alias if isinstance(alias[0], list) else [alias]
         safe = [path for path in paths if path == [name] or path[0] not in fields]
-        if len(safe) == len(paths):
+        if local_names and safe and [name] not in safe:
+            safe.append([name])
+        if safe == paths:
             continue
         changed = True
         if safe:

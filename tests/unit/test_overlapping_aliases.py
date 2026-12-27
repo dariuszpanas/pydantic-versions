@@ -4,7 +4,16 @@ from dataclasses import dataclass
 from typing import Annotated, Any, TypedDict, cast
 
 import pytest
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+)
 
 from pydantic_versions import (
     NestedFamily,
@@ -253,6 +262,42 @@ def test_raw_default_keeps_native_union_scoring(as_list: bool) -> None:
         assert family.validate({}, version=label).current_model == expected
 
 
+def test_raw_default_union_respects_parent_strictness() -> None:
+    class Cart(BaseModel):
+        model_config = ConfigDict(strict=True)
+        item: int | _Price = Field(default="123", validate_default=True)
+
+    family = SchemaFamily(
+        model=Cart,
+        name="cart_strict",
+        versions=(SchemaVersion("1", patches=(field_removed("item"),)), SchemaVersion("2")),
+    )
+    with pytest.raises(ValidationError) as expected:
+        Cart.model_validate({})
+    with pytest.raises(ValidationError) as actual:
+        family.validate({}, version="1")
+    assert actual.value.errors() == expected.value.errors()
+
+
+def test_raw_default_union_retains_sibling_data() -> None:
+    def add_seed(value: int, info: ValidationInfo) -> int:
+        return value + info.data["seed"]
+
+    class Cart(BaseModel):
+        seed: int = 10
+        item: Annotated[int, BeforeValidator(add_seed)] | _Price = Field(
+            default=1, validate_default=True
+        )
+
+    family = SchemaFamily(
+        model=Cart,
+        name="cart_sibling",
+        versions=(SchemaVersion("1", patches=(field_removed("item"),)), SchemaVersion("2")),
+    )
+    assert family.validate({}, version="1").current_model == Cart.model_validate({})
+    assert family.validate({"seed": 3}, version="1").current_model.item == 4
+
+
 def test_partial_raw_default_does_not_populate_a_sibling_by_name() -> None:
     class Child(BaseModel):
         first: int = Field(0, alias="second")
@@ -269,6 +314,27 @@ def test_partial_raw_default_does_not_populate_a_sibling_by_name() -> None:
     result = family.validate({}, version="1").current_model
     assert result == Parent.model_validate({})
     assert result.child.model_dump() == {"first": 1, "second": 0}
+
+
+def test_default_alias_policy_is_independent_of_an_unrelated_supplied_alias() -> None:
+    class Discount(BaseModel):
+        percent: int = Field(alias="discount")
+
+    class Parent(BaseModel):
+        offer: Discount
+        price: _Price = Field(default={"price": 1, "cost": 2}, validate_default=True)
+
+    family = SchemaFamily(
+        model=Parent,
+        name="offers",
+        versions=(SchemaVersion("1", patches=(field_removed("price"),)), SchemaVersion("2")),
+    )
+    raw = {"offer": {"discount": 12}}
+    result = family.validate(raw, version="1").current_model
+    assert result == Parent.model_validate(raw)
+    assert family.dump(data=result, version="1", include_version=False) == raw
+    with pytest.raises(ValidationError):
+        family.validate({"offer": {"percent": 12}}, version="1")
 
 
 def test_ambiguous_nested_default_does_not_bypass_post_init() -> None:
