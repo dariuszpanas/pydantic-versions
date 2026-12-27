@@ -1,7 +1,7 @@
 """Canonical field names already own their values after source validation."""
 
 from dataclasses import dataclass
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, TypedDict, cast
 
 import pytest
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, ValidationError
@@ -170,6 +170,78 @@ def test_nested_defaults_do_not_resolve_aliases_again_or_run_factories() -> None
             "item": {"price": 10, "cost": 20}
         }
     assert not calls
+
+
+def test_newly_validated_defaults_still_use_raw_aliases() -> None:
+    calls: list[int] = []
+
+    def make_default() -> dict[str, int]:
+        calls.append(1)
+        return {"price": 3, "cost": 4}
+
+    class Cart(BaseModel):
+        model_config = ConfigDict(validate_default=True)
+
+        supplied: _Price
+        first: _Price = Field(default={"price": 1, "cost": 2}, validate_default=True)
+        second: _Price = Field(default_factory=cast(Any, make_default))
+        third: _Price = _Price.model_validate({"price": 5, "cost": 6})
+
+    family = SchemaFamily(
+        model=Cart,
+        name="cart",
+        versions=(
+            SchemaVersion(
+                "1", patches=tuple(field_removed(n) for n in ("first", "second", "third"))
+            ),
+            SchemaVersion("2"),
+        ),
+    )
+    raw = {"supplied": {"price": 7, "cost": 8}}
+    result = family.validate(raw, version="1").current_model
+    assert calls == [1]
+    assert result == Cart.model_validate(raw)
+    assert result.model_fields_set == {"supplied"}
+    assert result.first.price == 2
+    assert result.second.price == 4
+    assert result.third.price == 6
+    assert result.supplied.price == 8
+    assert family.validate(raw, version="2").current_model == result
+
+
+def test_raw_default_errors_keep_the_native_field_location() -> None:
+    class Cart(BaseModel):
+        item: _Price = Field(default={"price": 9, "cost": "invalid"}, validate_default=True)
+
+    family = SchemaFamily(
+        model=Cart,
+        name="cart",
+        versions=(SchemaVersion("1", patches=(field_removed("item"),)), SchemaVersion("2")),
+    )
+    with pytest.raises(ValidationError) as expected:
+        Cart.model_validate({})
+    with pytest.raises(ValidationError) as actual:
+        family.validate({}, version="1")
+    assert expected.value.errors()[0]["loc"] == ("item", "cost")
+    assert actual.value.errors() == expected.value.errors()
+
+
+def test_partial_raw_default_does_not_populate_a_sibling_by_name() -> None:
+    class Child(BaseModel):
+        first: int = Field(0, alias="second")
+        second: int = Field(0, alias="other")
+
+    class Parent(BaseModel):
+        child: Child = Field(default={"second": 1}, validate_default=True)
+
+    family = SchemaFamily(
+        model=Parent,
+        name="parent",
+        versions=(SchemaVersion("1", patches=(field_removed("child"),)), SchemaVersion("2")),
+    )
+    result = family.validate({}, version="1").current_model
+    assert result == Parent.model_validate({})
+    assert result.child.model_dump() == {"first": 1, "second": 0}
 
 
 def test_ambiguous_nested_default_does_not_bypass_post_init() -> None:

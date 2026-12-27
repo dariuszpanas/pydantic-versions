@@ -26,6 +26,7 @@ from pydantic_versions._runtime_payload import (
     _model_revalidation_input,
 )
 from pydantic_versions._runtime_render import (
+    _ALIAS_CHANGE,
     _APPLICATION_VALIDATOR_CHANGE,
     _CARRIER_UNWRAP_CHANGE,
     _ENUM_BRIDGE_CHANGE,
@@ -336,11 +337,11 @@ def _canonical_validation_schema_transform(
     if canonical_names:
         if schema_type in ("model-fields", "typed-dict"):
             if _protect_canonical_names(schema["fields"]):
-                return schema, _STRUCTURAL_CHANGE
+                return schema, _STRUCTURAL_CHANGE | _ALIAS_CHANGE
         elif schema_type == "dataclass-args":
             fields = {field["name"]: field for field in schema["fields"]}
             if _protect_canonical_names(fields):
-                return schema, _STRUCTURAL_CHANGE
+                return schema, _STRUCTURAL_CHANGE | _ALIAS_CHANGE
     if allow_enum_bridges and schema_type == "function-after":
         enum_values = _enum_values(schema)
         if enum_values is not None:
