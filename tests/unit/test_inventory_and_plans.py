@@ -2096,6 +2096,48 @@ def test_equivalent_declarations_have_stable_ids_without_callable_identity() -> 
     assert second_callable.calls == 0
 
 
+def test_overlapping_routes_share_frozen_steps_only_within_one_family() -> None:
+    def collect(family: SchemaFamily[NestedPlanParent]) -> dict[str, PlanStep]:
+        seen: dict[str, PlanStep] = {}
+        for label in ("1", "2", "3"):
+            for plan in (family.plan_validation(label), family.plan_render(label)):
+                for step in plan.steps:
+                    assert seen.setdefault(step.id, step) is step
+        return seen
+
+    first = collect(_deterministic_nested_family())
+    second = collect(_deterministic_nested_family())
+    assert first == second
+    assert len(first) == 25  # 21 flat steps and four directed child conversions
+    assert all(step is not second[key] for key, step in first.items())
+
+
+def test_shared_custom_steps_keep_target_projections_out_of_longer_routes() -> None:
+    family = SchemaFamily(
+        model=InventoryConfig,
+        name="shared_custom",
+        versions=(
+            SchemaVersion("1"),
+            SchemaVersion("2", patches=(field_removed("feature"),)),
+            SchemaVersion("3"),
+        ),
+        transitions=(
+            VersionTransition(
+                "2", "3", upgrade=_identity, downgrade=_identity, downgrade_semantics="exact"
+            ),
+        ),
+    )
+    for operation in (family.plan_validation, family.plan_render):
+        oldest, middle = operation("1"), operation("2")
+        assert next(step for step in oldest.steps if step.kind == "custom_transition") is next(
+            step for step in middle.steps if step.kind == "custom_transition"
+        )
+        assert all(step.kind != "projection" for step in oldest.steps)
+        assert any(step.kind == "projection" for step in middle.steps)
+    assert family.plan_render("1").semantics == "exact"
+    assert family.plan_render("2").semantics == "lossy"
+
+
 def test_plan_json_is_deterministic_across_processes() -> None:
     repository = Path(__file__).resolve().parents[2]
     local = json.dumps(

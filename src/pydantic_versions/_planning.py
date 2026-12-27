@@ -69,32 +69,55 @@ def _build_planning_catalog(
         ),
         version_metadata=family.version_metadata,
     )
-    validation_plans = tuple(
-        _build_validation_plan(
-            family,
-            versions,
-            transitions,
-            nested,
-            decorator_nested,
-            source_index=source_index,
+    # Walk back from current. Each earlier label adds one edge before the
+    # validation route and one after the render route. Only the plan tuples
+    # copy references. The frozen steps belong to this compilation alone.
+    validation_route = (_current_validation_step(family, operation="validate"),)
+    render_route = (_current_validation_step(family, operation="render"),)
+    validation_plans: list[ConversionPlan] = []
+    render_plans: list[ConversionPlan] = []
+    implicit_downgrade = True
+    for index in reversed(range(len(versions))):
+        if index < len(transitions):
+            edge = transitions[index]
+            validation_route = (
+                _edge_steps(
+                    family, edge, nested, decorator_nested, operation="validate", ordinal=index
+                )
+                + validation_route
+            )
+            render_route += _edge_steps(
+                family, edge, nested, decorator_nested, operation="render", ordinal=index
+            )
+            implicit_downgrade &= edge.downgrade_kind == "implicit_identity"
+
+        validation_plans.append(
+            _build_validation_plan(
+                family,
+                version_descriptions[index],
+                validation_route,
+                source_index=index,
+            )
         )
-        for source_index in range(len(versions))
-    )
-    render_plans = tuple(
-        _build_render_plan(
-            family,
-            versions,
-            transitions,
-            nested,
-            decorator_nested,
-            target_index=target_index,
+        render_plans.append(
+            _build_render_plan(
+                family,
+                versions,
+                render_route,
+                projections=_render_projections(
+                    versions[-1],
+                    versions[index],
+                    version_descriptions[index],
+                    implicit_downgrade=implicit_downgrade,
+                    explicit_body=family.versions[index].wire_model,
+                ),
+                target_index=index,
+            )
         )
-        for target_index in range(len(versions))
-    )
     return _PlanningCatalog(
         inventory=inventory,
-        validation_plans=validation_plans,
-        render_plans=render_plans,
+        validation_plans=tuple(reversed(validation_plans)),
+        render_plans=tuple(reversed(render_plans)),
     )
 
 
@@ -171,18 +194,86 @@ def _describe_transition(transition: _CompiledTransition) -> TransitionDescripti
     )
 
 
-def _build_validation_plan(
+def _current_validation_step(
     family: SchemaFamily[Any],
-    versions: tuple[_CompiledVersion, ...],
-    transitions: tuple[_CompiledTransition, ...],
+    *,
+    operation: Literal["validate", "render"],
+) -> PlanStep:
+    return _step(
+        family,
+        operation=operation,
+        direction="upgrade" if operation == "validate" else "downgrade",
+        kind="current_validation",
+        source_version=family.current_version,
+        target_version=family.current_version,
+        schema_path=_ROOT_PATH,
+        semantics="not_applicable",
+        ordinal=0,
+    )
+
+
+def _edge_steps(
+    family: SchemaFamily[Any],
+    edge: _CompiledTransition,
     nested: tuple[_CompiledNestedFamily, ...],
     decorator_nested: tuple[_CompiledDecoratorNestedFamily, ...],
     *,
+    operation: Literal["validate", "render"],
+    ordinal: int,
+) -> tuple[PlanStep, ...]:
+    kind: StepKind
+    semantics: StepSemantics
+    identity: tuple[str, ...]
+    if operation == "validate":
+        source, target = edge.source, edge.target
+        kind = edge.upgrade_kind
+        semantics = "exact" if kind == "implicit_identity" else "not_applicable"
+        identity = (edge.upgrade_kind,)
+    else:
+        source, target = edge.target, edge.source
+        kind = "custom_transition" if edge.downgrade_kind == "unavailable" else edge.downgrade_kind
+        semantics = edge.downgrade_semantics
+        identity = (edge.downgrade_kind, edge.downgrade_semantics)
+    return (
+        *_nested_steps(
+            family,
+            nested,
+            operation=operation,
+            parent_source_version=source,
+            parent_target_version=target,
+            edge_ordinal=ordinal,
+        ),
+        *_decorator_nested_steps(
+            family,
+            decorator_nested,
+            operation=operation,
+            parent_source_version=source,
+            parent_target_version=target,
+            edge_ordinal=ordinal,
+        ),
+        _step(
+            family,
+            operation=operation,
+            direction="upgrade" if operation == "validate" else "downgrade",
+            kind=kind,
+            source_version=source,
+            target_version=target,
+            schema_path=_ROOT_PATH,
+            semantics=semantics,
+            ordinal=ordinal,
+            identity_details=identity,
+        ),
+    )
+
+
+def _build_validation_plan(
+    family: SchemaFamily[Any],
+    source: VersionDescription,
+    route: tuple[PlanStep, ...],
+    *,
     source_index: int,
 ) -> ConversionPlan:
-    source = versions[source_index]
-    source_label = source.projection.label
-    current_label = versions[-1].projection.label
+    source_label = source.label
     steps: list[PlanStep] = []
 
     if family.version_metadata is not None:
@@ -212,7 +303,7 @@ def _build_validation_plan(
             schema_path=_ROOT_PATH,
             semantics="not_applicable",
             ordinal=source_index,
-            identity_details=(source.wire_model_kind,),
+            identity_details=(source.wire_model,),
         )
     )
     steps.extend(
@@ -222,67 +313,17 @@ def _build_validation_plan(
             direction="upgrade",
             source_version=source_label,
             target_version=source_label,
-            descriptions=_describe_version(source).projections,
+            descriptions=source.projections,
             render=False,
-        )
-    )
-    for edge_index, transition in enumerate(transitions[source_index:], start=source_index):
-        steps.extend(
-            _nested_steps(
-                family,
-                nested,
-                operation="validate",
-                parent_source_version=transition.source,
-                parent_target_version=transition.target,
-                edge_ordinal=edge_index,
-            )
-        )
-        steps.extend(
-            _decorator_nested_steps(
-                family,
-                decorator_nested,
-                operation="validate",
-                parent_source_version=transition.source,
-                parent_target_version=transition.target,
-                edge_ordinal=edge_index,
-            )
-        )
-        kind: StepKind = transition.upgrade_kind
-        semantics: StepSemantics = "exact" if kind == "implicit_identity" else "not_applicable"
-        steps.append(
-            _step(
-                family,
-                operation="validate",
-                direction="upgrade",
-                kind=kind,
-                source_version=transition.source,
-                target_version=transition.target,
-                schema_path=_ROOT_PATH,
-                semantics=semantics,
-                ordinal=edge_index,
-                identity_details=(transition.upgrade_kind,),
-            )
-        )
-    steps.append(
-        _step(
-            family,
-            operation="validate",
-            direction="upgrade",
-            kind="current_validation",
-            source_version=current_label,
-            target_version=current_label,
-            schema_path=_ROOT_PATH,
-            semantics="not_applicable",
-            ordinal=0,
         )
     )
     return ConversionPlan(
         family=family.name,
         source_version=source_label,
-        target_version=current_label,
+        target_version=family.current_version,
         operation="validate",
         semantics="not_applicable",
-        steps=tuple(steps),
+        steps=tuple(steps) + route,
     )
 
 
@@ -312,14 +353,15 @@ def _uses_standard_wire_processing(body: type[BaseModel], target: type[BaseModel
 def _render_projections(
     current: _CompiledVersion,
     target: _CompiledVersion,
-    route: tuple[_CompiledTransition, ...],
+    description: VersionDescription,
     *,
+    implicit_downgrade: bool,
     explicit_body: type[BaseModel] | None,
 ) -> tuple[ProjectionDescription, ...]:
     """Include implicit field loss in render plans without inventing declared patches."""
     if explicit_body is None:
-        return _describe_version(target).projections
-    if any(edge.downgrade_kind != "implicit_identity" for edge in route):
+        return description.projections
+    if not implicit_downgrade:
         # A custom downgrade can encode multiple current fields in a single target field.
         return ()
     if not _uses_standard_wire_processing(explicit_body, target.model):
@@ -375,86 +417,22 @@ def _render_projections(
 def _build_render_plan(
     family: SchemaFamily[Any],
     versions: tuple[_CompiledVersion, ...],
-    transitions: tuple[_CompiledTransition, ...],
-    nested: tuple[_CompiledNestedFamily, ...],
-    decorator_nested: tuple[_CompiledDecoratorNestedFamily, ...],
+    route: tuple[PlanStep, ...],
     *,
+    projections: tuple[ProjectionDescription, ...],
     target_index: int,
 ) -> ConversionPlan:
     current_label = versions[-1].projection.label
     target = versions[target_index]
     target_label = target.projection.label
-    steps: list[PlanStep] = [
-        _step(
-            family,
-            operation="render",
-            direction="downgrade",
-            kind="current_validation",
-            source_version=current_label,
-            target_version=current_label,
-            schema_path=_ROOT_PATH,
-            semantics="not_applicable",
-            ordinal=0,
-        )
-    ]
-
-    route = transitions[target_index:]
-    for edge_index, transition in reversed(tuple(enumerate(route, start=target_index))):
-        steps.extend(
-            _nested_steps(
-                family,
-                nested,
-                operation="render",
-                parent_source_version=transition.target,
-                parent_target_version=transition.source,
-                edge_ordinal=edge_index,
-            )
-        )
-        steps.extend(
-            _decorator_nested_steps(
-                family,
-                decorator_nested,
-                operation="render",
-                parent_source_version=transition.target,
-                parent_target_version=transition.source,
-                edge_ordinal=edge_index,
-            )
-        )
-        kind: StepKind = (
-            "custom_transition"
-            if transition.downgrade_kind == "unavailable"
-            else transition.downgrade_kind
-        )
-        steps.append(
-            _step(
-                family,
-                operation="render",
-                direction="downgrade",
-                kind=kind,
-                source_version=transition.target,
-                target_version=transition.source,
-                schema_path=_ROOT_PATH,
-                semantics=transition.downgrade_semantics,
-                ordinal=edge_index,
-                identity_details=(
-                    transition.downgrade_kind,
-                    transition.downgrade_semantics,
-                ),
-            )
-        )
-    steps.extend(
+    steps = list(
         _projection_steps(
             family,
             operation="render",
             direction="downgrade",
             source_version=target_label,
             target_version=target_label,
-            descriptions=_render_projections(
-                versions[-1],
-                target,
-                route,
-                explicit_body=family.versions[target_index].wire_model,
-            ),
+            descriptions=projections,
             render=True,
         )
     )
@@ -501,10 +479,11 @@ def _build_render_plan(
             ),
         )
     )
+    plan_steps = route + tuple(steps)
     semantics: StepSemantics = "exact"
-    if any(step.semantics == "unavailable" for step in steps):
+    if any(step.semantics == "unavailable" for step in plan_steps):
         semantics = "unavailable"
-    elif any(step.semantics == "lossy" for step in steps):
+    elif any(step.semantics == "lossy" for step in plan_steps):
         semantics = "lossy"
     return ConversionPlan(
         family=family.name,
@@ -512,7 +491,7 @@ def _build_render_plan(
         target_version=target_label,
         operation="render",
         semantics=semantics,
-        steps=tuple(steps),
+        steps=plan_steps,
     )
 
 

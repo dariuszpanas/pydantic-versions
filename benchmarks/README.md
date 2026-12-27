@@ -128,3 +128,39 @@ The report records the imported source root, Git revision and dirty state,
 Python, Pydantic, platform, warm-up count, repeat count, and every raw sample.
 Compare the three `reconcile_reordered_occurrences` medians as both absolute
 times and ratios, then compare `select_multi_route_union` on the same machine.
+
+## Version history scaling
+
+`plan_scaling.py` measures a one-field family with identity transitions at 10,
+50, 100 and 200 labels. Run the candidate script twice with the same Python
+environment. Set `PYTHONPATH` to each checkout's `src` directory in turn.
+
+```sh
+uv sync --frozen
+PYTHONPATH=../pydantic-versions-base/src .venv/bin/python -B benchmarks/plan_scaling.py --repeats 3
+PYTHONPATH=src .venv/bin/python -B benchmarks/plan_scaling.py --repeats 3
+```
+
+For a short PowerShell check from the candidate checkout, run
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+.\.venv\Scripts\python.exe -B benchmarks/plan_scaling.py --labels 1 10 --repeats 1
+```
+
+Check `source_root` in each JSON report and compare `plans_sha256` for each
+size. The digest covers every serialized validation and render plan in label
+order, including all step IDs and semantics. Each timing sample measures
+`compile()` on a fresh family after one unmeasured warm-up. Imports, family
+declaration, explicit garbage collection and inspection are outside the timer.
+A separate fresh compilation records the peak Python allocations seen by
+`tracemalloc`. That measurement excludes native allocations outside Python's
+allocator and does not measure process memory.
+
+Each family constructs its own immutable steps. Overlapping routes share
+transition steps and the current validation boundary within each operation.
+Each plan still stores a complete tuple for direct lookup. For this workload
+with `n` labels there are `7n` distinct step values across `n(n + 6)` references.
+At 200 labels, 1,400 step objects serve 41,200 references. The tuples still
+require quadratic space. `route_tuple_bytes` sums their shallow sizes, including
+reference slots and excluding the steps themselves.
