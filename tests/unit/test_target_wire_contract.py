@@ -2381,7 +2381,8 @@ def test_nested_collection_visitor_preserves_nested_optional_shapes() -> None:
 
 
 @pytest.mark.parametrize("collection_kind", ["set", "frozenset"])
-def test_nested_serialization_preserves_set_cardinality(collection_kind: str) -> None:
+@pytest.mark.parametrize("size", [2, 64])
+def test_nested_serialization_preserves_set_cardinality(collection_kind: str, size: int) -> None:
     class Child(BaseModel):
         model_config = ConfigDict(frozen=True)
 
@@ -2425,7 +2426,7 @@ def test_nested_serialization_preserves_set_cardinality(collection_kind: str) ->
         versions=(SchemaVersion("1"), SchemaVersion("2")),
         nested=(NestedFamily("children", child_family, matching_labels()),),
     )
-    values = {Child(value=1), Child(value=2)}
+    values = {Child(value=i) for i in range(size)}
     container = values if collection_kind == "set" else frozenset(values)
 
     with pytest.raises(InvalidMigrationError, match="cannot preserve set cardinality"):

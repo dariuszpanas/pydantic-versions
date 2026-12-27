@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Canonical validation now preserves each declared field's value when input
   aliases overlap, including swapped names, shared paths and explicit
   historical bodies. Raw input still follows Pydantic's alias policy.
+- Reduced duplicate checks when rendering large nested sets by indexing
+  plain JSON values. Hash matches still require equality, and custom values
+  retain ordered Python comparisons.
 
 ### Fixed
 - Compilation now raises `UnsupportedWireModelError` when a historical rename

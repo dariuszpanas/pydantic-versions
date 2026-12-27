@@ -767,7 +767,65 @@ def _nested_family_collection_kind(
     return None
 
 
+def _payload_fingerprint(value: Any, containers: set[int]) -> int | None:
+    """Index only plain JSON trees whose equality cannot invoke application code."""
+    kind = type(value)
+    if kind is int or kind is str or kind is float or kind is bool or value is None:
+        # Python equality crosses numeric types, including True, 1, and 1.0.
+        return hash(value)
+    if kind is not dict and kind is not list:
+        return None
+    # Bound recursion and avoid expanding cycles or shared subtrees. These
+    # shapes retain the original identity and comparison semantics.
+    if len(containers) >= 32 or id(value) in containers:
+        return None
+    containers.add(id(value))
+    if kind is dict:
+        fields: list[tuple[str, int]] = []
+        for key, field in value.items():
+            if type(key) is not str:
+                return None
+            child = _payload_fingerprint(field, containers)
+            if child is None:
+                return None
+            fields.append((key, child))
+        return hash(frozenset(fields))
+    items: list[int] = []
+    for item in value:
+        child = _payload_fingerprint(item, containers)
+        if child is None:
+            return None
+        items.append(child)
+    return hash(tuple(items))
+
+
 def _has_duplicate_payload(payload: list[Any]) -> bool:
+    # Small collections cost less to scan than to index.
+    if type(payload) is not list or len(payload) < 32:
+        return _has_duplicate_pair(payload)
+    first: dict[int, Any] = {}
+    collisions: dict[int, list[Any]] = {}
+    for item in payload:
+        key = _payload_fingerprint(item, set())
+        if key is None:
+            # An unsupported value can compare equal to any earlier item.
+            # Restart before invoking user-defined equality even once.
+            return _has_duplicate_pair(payload)
+        if key not in first:
+            first[key] = item
+            continue
+        previous = first[key]
+        if previous is item or previous == item:
+            return True
+        # Allocate extra storage only for genuine hash collisions.
+        bucket = collisions.setdefault(key, [])
+        if item in bucket:
+            return True
+        bucket.append(item)
+    return False
+
+
+def _has_duplicate_pair(payload: list[Any]) -> bool:
     for index, item in enumerate(payload):
         for previous_index in range(index):
             previous = payload[previous_index]

@@ -56,6 +56,45 @@ Neither this release comparison nor earlier optimization results establish an
 advantage over unversioned Pydantic. See the
 [performance guide](../docs/guide/performance.md) for application tradeoffs.
 
+## Nested set scaling
+
+`nested_set_scaling.py` measures a warmed `SchemaFamily.dump` of a set of
+frozen child models at 500, 1,000, 2,000 and 4,000 distinct values. The
+script checks each output's values, cardinality and version metadata outside
+the timed section. It records every timed sample as JSON. Separate runs
+measure peak Python allocations with `tracemalloc` and the cumulative time
+spent detecting duplicates with `cProfile`.
+
+From the candidate checkout, select each source tree in turn. Check the
+`source_root` in the report and alternate run order across process pairs.
+
+```sh
+uv sync --frozen
+PYTHONPATH=../pydantic-versions-base/src .venv/bin/python -B benchmarks/nested_set_scaling.py --repeats 5
+PYTHONPATH=src .venv/bin/python -B benchmarks/nested_set_scaling.py --repeats 5
+```
+
+For a short PowerShell run, use
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+.\.venv\Scripts\python.exe -B benchmarks/nested_set_scaling.py --sizes 16 128 --repeats 1
+```
+
+The index trades temporary space for fewer comparisons. At 4,000 children,
+three alternating process pairs on Windows with Python 3.12.15 and Pydantic
+2.14.4 gave median warm times of 548 ms on `026db67` and 93 ms with the
+index. The median peak for the full dump rose from 5.34 to 5.59 MB. The
+isolated scan peaked at 318 kB with the index. Its peak is measured separately
+and cannot be added to the full dump's peak. These figures describe this
+workload and machine only.
+
+The index is used for 32 or more rows. It checks actual equality after a
+hash match and respects mapping key order independence, list order and
+Python numeric equality. Custom values, repeated containers within a row
+and rows with more than 32 containers use ordered pairwise comparison.
+That fallback and heavy hash collisions can still take quadratic time.
+
 ## Decorator scaling details
 
 `decorator_runtime.py` measures the two scaling shapes tracked by issue #100:
