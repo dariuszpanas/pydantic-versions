@@ -226,6 +226,33 @@ def test_raw_default_errors_keep_the_native_field_location() -> None:
     assert actual.value.errors() == expected.value.errors()
 
 
+@pytest.mark.parametrize("as_list", [False, True])
+def test_raw_default_keeps_native_union_scoring(as_list: bool) -> None:
+    class PriceOnly(BaseModel):
+        price: int
+
+    class Cart(BaseModel):
+        item: PriceOnly | _Price = Field(default={"price": 1, "cost": 2}, validate_default=True)
+
+    class Basket(BaseModel):
+        item: list[PriceOnly | _Price] = Field(
+            default=[{"price": 1, "cost": 2}], validate_default=True
+        )
+
+    model = Basket if as_list else Cart
+    family = SchemaFamily(
+        model=model,
+        name="price_union",
+        versions=(SchemaVersion("1", patches=(field_removed("item"),)), SchemaVersion("2")),
+    )
+    expected = model.model_validate({})
+    item = expected.item[0] if isinstance(expected, Basket) else expected.item
+    assert isinstance(item, _Price)
+    assert item.model_dump() == {"price": 2, "cost": 1}
+    for label in ("1", "2"):
+        assert family.validate({}, version=label).current_model == expected
+
+
 def test_partial_raw_default_does_not_populate_a_sibling_by_name() -> None:
     class Child(BaseModel):
         first: int = Field(0, alias="second")
