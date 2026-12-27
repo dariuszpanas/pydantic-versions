@@ -56,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrected render plans that reported `exact` when an explicit historical
   model ignored or unconditionally excluded current fields on an implicit
   downgrade. Plans now identify dropped fields and propagate `lossy` to parents.
+- Report nested fields dropped by ordinary explicit historical models as
+  `lossy` render steps at their full paths, such as `$.feature.enabled`.
 
 ## [1.0.4] - 2026-10-25
 

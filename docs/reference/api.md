@@ -347,6 +347,23 @@ them unconditionally from ordinary serialization. Each dropped field adds a
 input locations. Fields excluded from the current wire model and extras
 retained by the target do not count as removals.
 
+The same check follows unambiguous, direct `BaseModel` fields, including
+optional models. For example, if both bodies have a `feature` field but the
+historical feature ignores `enabled`, the step path is `$.feature.enabled`.
+Each sibling gets its own path. Traversal stops at a repeated pair of model
+types on the same path, collections, ambiguous unions and inputs shared by
+multiple fields. A declared child family participates when its label stays
+fixed or an implicit downgrade passes its canonical fields through unchanged.
+Child projections, custom transitions and changes to descendant labels
+remain the responsibility of the child's own plan.
+
+These steps describe the rendered document. A retained extra may still be
+ignored on a later read, and a target that forbids extras may reject a dump.
+For nested aliased fields, the check follows the names accepted during
+rendering. When Pydantic does not forward the canonical `by_name=True`
+override through the family metadata wrapper, the nested model's name
+population settings determine whether it consumes the field or leaves an extra.
+
 This structural check accounts for computed fields that expose an excluded
 value under a matching output name. It infers removals only for ordinary
 Pydantic processing. Custom core schemas, construction hooks, validators,
