@@ -263,6 +263,13 @@ aliases are likewise rejected instead of being weakened or executed. Untyped
 `extra` behavior and JSON-serializable static schema metadata declared directly
 on a field remain supported.
 
+For a nested `set` or `frozenset` default, distinct members must stay distinct
+in every projected version. For example, removing the only field that
+distinguishes two children would silently drop one child whenever the parent
+field is omitted. Compilation raises `UnsupportedWireModelError` in this case.
+Use `field_default()` to declare an explicit default for the affected version
+or retain a field that distinguishes the children.
+
 ## Version Discriminators
 
 When a family declares version metadata, the generated document contract uses
