@@ -745,6 +745,95 @@ def test_declarative_annotated_discriminator_is_preserved() -> None:
     assert wire.model_json_schema()["properties"]["pet"]["discriminator"]["propertyName"] == "kind"
 
 
+@pytest.mark.parametrize("target", ["_id", "__id__", "__config__", "model_config"])
+def test_historical_rename_requires_a_representable_pydantic_field(target: str) -> None:
+    class Record(BaseModel):
+        id: int = 10
+
+    family = SchemaFamily(
+        model=Record,
+        name="record",
+        versions=(
+            SchemaVersion("1", patches=(field_renamed("id", target),)),
+            SchemaVersion("2"),
+        ),
+    )
+
+    with pytest.raises(UnsupportedWireModelError, match="family 'record', version '1'") as error:
+        family.compile()
+    if target == "model_config":
+        # Pydantic rejects this reserved name during model construction.
+        assert target in str(error.value.__cause__)
+    else:
+        assert target in str(error.value)
+    with pytest.raises(UnsupportedWireModelError):
+        family.plan_render("1")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "_version",
+        ("_version",),
+        ("_meta", "version"),
+        ("meta", "_details", "version"),
+        ("meta", "_version"),
+        ("meta", "__config__"),
+    ],
+)
+def test_family_metadata_requires_public_fields_at_every_level(
+    path: str | tuple[str, ...],
+) -> None:
+    class Record(BaseModel):
+        id: int
+
+    family = SchemaFamily(
+        model=Record,
+        name="record",
+        versions=(SchemaVersion("1"),),
+        version_metadata=VersionMetadata(path),
+    )
+
+    with pytest.raises(UnsupportedWireModelError, match="family-owned version metadata"):
+        family.model_for("1")
+
+    with_explicit_body = SchemaFamily(
+        model=Record,
+        name="record_explicit",
+        versions=(SchemaVersion("1", wire_model=Record), SchemaVersion("2")),
+        version_metadata=VersionMetadata(path),
+    )
+    with pytest.raises(UnsupportedWireModelError, match="family-owned version metadata"):
+        with_explicit_body.compile()
+
+
+def test_underscore_wire_keys_round_trip_as_body_and_metadata_aliases() -> None:
+    class Record(BaseModel):
+        id: int = 10
+        revision: str = Field(default="2", alias="_version")
+
+    class Historical(BaseModel):
+        id: int = Field(alias="_id")
+        revision: Literal["1"] = Field(default="1", alias="_version")
+
+    family = SchemaFamily(
+        model=Record,
+        name="record",
+        versions=(SchemaVersion("1", wire_model=Historical), SchemaVersion("2")),
+        version_metadata=VersionMetadata("_version", owner="model"),
+    )
+    historical = family.model_for("1")
+    assert historical.model_json_schema(mode="validation")["properties"]["_id"]["type"] == "integer"
+    assert (
+        historical.model_json_schema(mode="serialization")["properties"]["_version"]["const"] == "1"
+    )
+    validated = family.validate({"_id": 16, "_version": "1"})
+    assert validated.current_model.id == 16
+    assert validated.current_model.revision == "2"
+    assert family.dump(version="1", data=Record(id=123)) == {"_id": 123, "_version": "1"}
+    assert family.dump(version="2", data=Record(id=123)) == {"id": 123, "_version": "2"}
+
+
 def test_generated_fields_preserve_alias_modes_and_apply_generators_after_rename() -> None:
     def to_camel(field_name: str) -> str:
         head, *tail = field_name.split("_")

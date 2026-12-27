@@ -875,11 +875,20 @@ def _model_metadata_field(family: SchemaFamily[Any]) -> str | None:
     return field_name
 
 
-def _validate_family_metadata_collision(family: SchemaFamily[Any]) -> None:
+def _validate_family_metadata_fields(family: SchemaFamily[Any]) -> None:
     metadata = family.version_metadata
     if metadata is None or metadata.owner != "family":
         return
-    root_name = metadata.path if isinstance(metadata.path, str) else metadata.path[0]
+    components = (metadata.path,) if isinstance(metadata.path, str) else metadata.path
+    # Each component becomes a field on the document or a generated wrapper.
+    for part in components:
+        if part.startswith("_"):
+            _raise_unsupported(
+                family,
+                f"family-owned version metadata component {part!r} starts with an underscore "
+                "and cannot be a Pydantic field",
+            )
+    root_name = components[0]
     for field_name, field_info in family.model.model_fields.items():
         attributes = field_info.asdict()["attributes"]
         if any(
