@@ -17,8 +17,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    computed_field,
     create_model,
     model_serializer,
+    model_validator,
 )
 
 from pydantic_versions import (
@@ -611,6 +613,92 @@ def test_explicit_target_exclusions_are_distinct_from_preserved_extras() -> None
         "internal": "current",
         "meta": {"version": "2"},
     }
+
+
+def test_computed_output_can_restore_an_excluded_field_in_nested_render_plans() -> None:
+    calls: list[int] = []
+
+    class Legacy(BaseModel):
+        value: int = Field(exclude=True)
+
+        @computed_field(alias="value")
+        @property
+        def public_value(self) -> int:
+            calls.append(self.value)
+            return self.value
+
+    child = SchemaFamily(
+        model=NestedPlanChild,
+        name="computed_child",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+    )
+    parent = SchemaFamily(
+        model=NestedPlanParent,
+        name="computed_parent",
+        versions=(SchemaVersion("1"), SchemaVersion("2")),
+        nested=(NestedFamily("child", child, matching_labels()),),
+    )
+    assert child.plan_render("1").semantics == "exact"
+    plan = parent.plan_render("1")
+    assert plan.semantics == "exact"
+    assert next(step for step in plan.steps if step.kind == "nested").semantics == "exact"
+    assert calls == []
+    assert parent.dump(data={"child": {"value": 9}}, version="1")["child"] == {"value": 9}
+    assert calls == [9]
+
+
+def test_computed_alias_only_restores_its_matching_excluded_input() -> None:
+    class Legacy(BaseModel):
+        stored: int = Field(validation_alias="value", exclude=True)
+        internal: str = Field(exclude=True)
+
+        @computed_field(alias="value")
+        @property
+        def public_value(self) -> int:
+            return self.stored
+
+    family = SchemaFamily(
+        model=NestedRouteChild,
+        name="computed_alias",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+        version_metadata=None,
+    )
+    plan = family.plan_render("1")
+    assert [step.schema_path for step in plan.steps if step.semantics == "lossy"] == ["internal"]
+    assert family.dump(data=NestedRouteChild(value=9), version="1") == {"value": 9}
+
+
+@pytest.mark.parametrize("custom_output", [False, True])
+def test_explicit_body_can_remap_input_before_ignoring_extras(custom_output: bool) -> None:
+    calls: list[int] = []
+
+    class Legacy(BaseModel):
+        stored: int = Field(serialization_alias="value")
+
+        @model_validator(mode="before")
+        @classmethod
+        def retain_value(cls, data: dict[str, Any]) -> dict[str, Any]:
+            calls.append(data["value"])
+            return {"stored": data["value"]}
+
+    class CustomOutput(Legacy):
+        @model_serializer
+        def serialize(self) -> dict[str, int]:
+            return {"value": self.stored}
+
+    family = SchemaFamily(
+        model=NestedPlanChild,
+        name="remapped_input",
+        versions=(
+            SchemaVersion("1", wire_model=CustomOutput if custom_output else Legacy),
+            SchemaVersion("2"),
+        ),
+        version_metadata=None,
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert calls == []
+    assert family.dump(data=NestedPlanChild(value=9), version="1") == {"value": 9}
+    assert calls == [9]
 
 
 def test_custom_downgrade_owns_explicit_target_semantics_across_identity_edges() -> None:

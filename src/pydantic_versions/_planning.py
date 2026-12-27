@@ -281,6 +281,16 @@ def _build_validation_plan(
     )
 
 
+def _can_remap_input(body: type[BaseModel]) -> bool:
+    """Whole-model input hooks run before Pydantic discards undeclared keys."""
+    decorators = body.__pydantic_decorators__
+    return body.__pydantic_custom_init__ or any(
+        validator.info.mode in ("before", "wrap")
+        for group in (decorators.model_validators, decorators.root_validators)
+        for validator in group.values()
+    )
+
+
 def _render_projections(
     current: _CompiledVersion,
     target: _CompiledVersion,
@@ -295,20 +305,49 @@ def _render_projections(
         # A custom downgrade can encode multiple current fields in a single target field.
         return ()
 
+    # A computed property can expose an excluded field. A whole-model input
+    # hook can also route an otherwise ignored key to a serialized field.
+    # Compare resolved output names without running application code.
+    remaps_input = _can_remap_input(explicit_body)
+    outputs = {
+        field.alias if field.alias is not None else name
+        for name, field in explicit_body.model_computed_fields.items()
+    }
+    if remaps_input:
+        outputs.update(
+            field.serialization_alias if field.serialization_alias is not None else name
+            for name, field in explicit_body.model_fields.items()
+            if field.exclude is not True
+        )
+    restored = outputs | {
+        name
+        for name, field in current.model.model_fields.items()
+        if field.serialization_alias in outputs
+    }
+
     # Canonical input uses Python names. An explicit body can also consume those
     # names through validation aliases, including choices and nested paths.
-    represented: set[str] = set()
+    represented = restored.copy() if remaps_input else set()
     excluded: set[str] = set()
     for name, field in target.model.model_fields.items():
-        inputs = excluded if field.exclude is True else represented
-        inputs.add(name)
+        inputs = {name}
         for path in _alias_paths(field.validation_alias, fallback=field.alias):
             if path and isinstance(path[0], str):
                 inputs.add(path[0])
+        if (
+            field.exclude is True
+            and inputs.isdisjoint(restored)
+            and field.serialization_alias not in outputs
+        ):
+            excluded.update(inputs)
+        else:
+            represented.update(inputs)
 
-    # A body serializer can emit excluded values. Conditional exclusions also
-    # depend on application code and cannot prove unconditional loss.
-    if excluded and _model_has_model_serializer(explicit_body):
+    # A model serializer controls all output names, so field exclusions
+    # alone cannot establish which accepted inputs are lost.
+    if (excluded or remaps_input) and _model_has_model_serializer(explicit_body):
+        if remaps_input:
+            return ()
         represented.update(excluded)
     # Allowed extras survive output and forbidden extras fail validation.
     ignores_extras = explicit_body.model_config.get("extra") not in ("allow", "forbid")

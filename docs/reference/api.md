@@ -345,11 +345,15 @@ whether an explicit historical model ignores current wire fields or excludes
 them unconditionally from ordinary serialization. Each dropped field adds a
 `lossy` projection step at its current field name. Validation aliases count as
 input locations. Fields excluded from the current wire model and extras
-retained by the target do not count as removals. The check is structural.
-It cannot predict conditional exclusions or the output of a custom model
-serializer. These inferred steps appear only in render plans. The inventory
-continues to describe declared patches, and custom downgrades retain their
-declared semantics.
+retained by the target do not count as removals.
+
+This structural check accounts for computed fields that expose an excluded
+value under a matching output name. Whole-model input hooks can also route
+an undeclared key to a matching output. Planning never executes these hooks,
+computed properties or serializers. Test actual round trips when application
+code determines the values or keys emitted. Inferred steps appear only in
+render plans. The inventory continues to describe declared patches, and custom
+downgrades retain their declared semantics.
 
 Every parent edge whose child-version mapping changes has one `nested` step per
 declared path, in declaration order and immediately before the owning parent
