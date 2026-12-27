@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added an executable [schema negotiation example](guide/application-exchange.md#select-an-exact-common-version)
+  that checks peer identity and tested labels, returns the selected render
+  plan and requires explicit consent for lossy output.
+
 ### Changed
 - Reduced compilation time and memory use for long version histories by
   sharing immutable steps across one family's validation and render plans.
