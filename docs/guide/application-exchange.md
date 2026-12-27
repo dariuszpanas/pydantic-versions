@@ -2,19 +2,20 @@
 
 `pydantic-versions` can sit at the boundary between applications that share a
 configuration contract but deploy different software releases. The schema
-version describes the exchanged document; it is independent from either
-application's package version.
+version describes the exchanged document independently of either application's
+package version.
 
 Consider a producer that understands schema versions `1`, `2`, and `3`, while a
 consumer still accepts only `1` and `2`. The producer can validate old input
 into its current model and render version `2` for the consumer. The applications
-exchange serialized data, not Python models or schema-family objects.
+exchange serialized data. Each side owns its own Python models.
 
 ## Give the shared contract an identity
 
 Both applications need an agreed protocol identity and immutable version
-labels:
+labels. Here they share a configuration identifier.
 
+<!-- pv-doc-test: application-exchange -->
 ```python
 PIPELINE_CONFIG_SCHEMA = "com.example.pipeline-config"
 ```
@@ -29,8 +30,9 @@ schema label.
 
 ## Declare independent application models
 
-The producer owns its current application model and history:
+The producer owns its current application model and history.
 
+<!-- pv-doc-test: application-exchange -->
 ```python
 from pydantic import BaseModel
 from pydantic_versions import (
@@ -51,7 +53,7 @@ class ProducerConfig(BaseModel):
 
 PRODUCER_SCHEMA = SchemaFamily(
     model=ProducerConfig,
-    name="com.example.pipeline-config",
+    name=PIPELINE_CONFIG_SCHEMA,
     versions=(
         SchemaVersion(
             "1",
@@ -74,8 +76,9 @@ PRODUCER_SCHEMA = SchemaFamily(
 ```
 
 The consumer declares the same shared wire versions against its own model. It
-does not import `ProducerConfig` or `PRODUCER_SCHEMA`:
+does not import `ProducerConfig` or `PRODUCER_SCHEMA`.
 
+<!-- pv-doc-test: application-exchange -->
 ```python
 class ConsumerConfig(BaseModel):
     endpoint: str
@@ -86,7 +89,7 @@ class ConsumerConfig(BaseModel):
 
 CONSUMER_SCHEMA = SchemaFamily(
     model=ConsumerConfig,
-    name="com.example.pipeline-config",
+    name=PIPELINE_CONFIG_SCHEMA,
     versions=(
         SchemaVersion(
             "1",
@@ -114,73 +117,157 @@ an exchange test.
 
 ## Advertise accepted versions
 
-The consumer can publish a small application-owned capability document:
+The consumer starts with the labels it has tested for incoming documents.
+It filters out any label with an `unavailable` validation step. Inspect
+individual steps because the overall validation plan says `not_applicable`
+even when a nested downgrade blocks that route.
 
-```json
-{
-  "schema": "com.example.pipeline-config",
-  "accepts": ["1", "2"]
+<!-- pv-doc-test: application-exchange -->
+```python
+tested_inputs = ("1", "2")
+accepted = tuple(
+    label
+    for label in tested_inputs
+    if all(step.semantics != "unavailable" for step in CONSUMER_SCHEMA.plan_validation(label).steps)
+)
+```
+
+The consumer can send these labels in an HTTP response, message header or
+sidecar file. The applications agree on a format for that document. Here
+Pydantic requires a JSON array of non-empty strings. A malformed value such
+as `"accepts": "12"` raises `ValidationError` before selection.
+
+<!-- pv-doc-test: application-exchange -->
+```python
+import json
+from typing import Annotated
+
+from pydantic import Field
+
+
+Label = Annotated[str, Field(min_length=1)]
+
+
+class ConsumerCapabilities(BaseModel, strict=True, frozen=True):
+    schema_id: Label = Field(alias="schema")
+    accepts: tuple[Label, ...]
+
+
+capabilities = ConsumerCapabilities(schema=CONSUMER_SCHEMA.name, accepts=accepted)
+advertisement = capabilities.model_dump_json(by_alias=True)
+assert json.loads(advertisement) == {
+    "schema": "com.example.pipeline-config",
+    "accepts": ["1", "2"],
 }
 ```
 
-This is deliberately not a `pydantic-versions` transport API. It can be an HTTP
-response, message header, sidecar file, command-line setting, or deployment
-contract.
-
 ## Select an exact common version
 
-The producer already has the primitives needed to select a target. Declared
-versions give its preference order, and `plan_render()` reports whether a
-target is exact, lossy, or unavailable:
+The producer keeps a local set of labels verified against this consumer.
+For each shared label it compares the emitted document with what the consumer
+actually reads, including aliases, defaults and non-default nested values.
+Keep a label out of this set if the observed loss differs from the plan.
 
+The following application function returns the [render plan](migrations.md#preflight-rendering).
+Its `target_version` is the chosen label. The caller can inspect the steps
+and decide whether to send the document before running any transitions.
+
+<!-- pv-doc-test: application-exchange -->
 ```python
-from collections.abc import Iterable
+from typing import Any
 
-from pydantic_versions import IrreversibleTransitionError, SchemaFamily
+from pydantic_versions import ConversionPlan, IrreversibleTransitionError
 
 
 class NoCompatibleSchemaVersionError(RuntimeError):
     pass
 
 
-def select_target_version(
-    producer: SchemaFamily,
-    accepted: Iterable[str],
+def select_render_plan(
+    producer: SchemaFamily[Any],
+    consumer: ConsumerCapabilities,
     *,
+    verified: frozenset[str],
     allow_lossy: bool = False,
-) -> str:
-    accepted_labels = set(accepted)
+) -> ConversionPlan:
+    if not isinstance(allow_lossy, bool):
+        raise TypeError("allow_lossy must be a boolean")
+    if consumer.schema_id != producer.name:
+        raise NoCompatibleSchemaVersionError("Different schema identity")
+
+    candidates = verified.intersection(consumer.accepts)
     for declaration in reversed(producer.versions):
-        if declaration.label not in accepted_labels:
+        if declaration.label not in candidates:
             continue
         try:
             plan = producer.plan_render(declaration.label)
         except IrreversibleTransitionError:
             continue
-        if plan.semantics == "exact" or allow_lossy:
-            return declaration.label
-    raise NoCompatibleSchemaVersionError
+        if plan.semantics == "exact" or (allow_lossy and plan.semantics == "lossy"):
+            return plan
+    raise NoCompatibleSchemaVersionError("No eligible common version")
+
+
+peer = ConsumerCapabilities.model_validate_json(advertisement)
+verified_labels = frozenset({"1", "2"})
+plan = select_render_plan(PRODUCER_SCHEMA, peer, verified=verified_labels)
+assert (plan.target_version, plan.semantics) == ("2", "exact")
 ```
 
-For the example above, version `2` is the newest exact common version. Version
-`1` is lossy because it omits `telemetry`. A deployment may permit that loss,
-but it must opt in rather than discovering it after data has been discarded.
+The producer scans its declarations from last to first. Labels are opaque,
+case-sensitive strings. Consumer order, duplicates and unknown labels have
+no effect. An unavailable route is skipped even with loss enabled. Declaration
+and compilation errors propagate.
 
-The same decision includes declared nested families. If a child schema loses a
-field on the selected route, the parent plan is lossy and the selector above
-requires `allow_lossy=True`. If a child route has no required downgrade,
-`plan_render()` rejects the parent route and the selector continues searching.
-This preflight is payload-independent, so an optional child or an empty child
-collection cannot make an otherwise unavailable contract safe.
+Version `1` omits `telemetry`. If a consumer accepts only that label, the
+default call raises `NoCompatibleSchemaVersionError`. The producer can opt
+in locally when that loss is acceptable.
 
-Version labels are opaque strings. “Newest” here means the producer's declared
-order, not lexical or numeric sorting.
+<!-- pv-doc-test: application-exchange -->
+```python
+legacy_peer = ConsumerCapabilities.model_validate_json(
+    '{"schema": "com.example.pipeline-config", "accepts": ["1"]}'
+)
+legacy_plan = select_render_plan(
+    PRODUCER_SCHEMA, legacy_peer, verified=verified_labels, allow_lossy=True
+)
+assert (legacy_plan.target_version, legacy_plan.semantics) == ("1", "lossy")
+
+source = ProducerConfig(endpoint="https://worker.example", telemetry=False)
+legacy = PRODUCER_SCHEMA.dump(version=legacy_plan.target_version, data=source)
+assert "telemetry" not in legacy
+assert CONSUMER_SCHEMA.validate(legacy).current_model.telemetry is True
+```
+
+Here the consumer restores its default of `True` even though the producer
+disabled telemetry. If that change is unacceptable, refuse the exchange.
+
+Opting in makes the newest permitted label win, even over an older exact
+one. For example, suppose the producer declares `v9`, `v10`, then `current`,
+and both historical labels are verified.
+
+| Consumer accepts | Producer plans | Default | With `allow_lossy=True` |
+| --- | --- | --- | --- |
+| `v10`, `v9` | Both exact | `v10` | `v10` |
+| `v9`, `v10` | `v9` exact, `v10` lossy | `v9` | `v10` |
+| `v10` | Required child downgrade unavailable | Error | Error |
+| `V9`, `other` | No matching label | Error | Error |
+
+Child loss reported by the parent plan requires the same opt-in. An
+unavailable child blocks the route even for an absent optional value or an
+empty collection. Selection never inspects the payload.
+
+An `exact` plan describes the producer's declared route. It cannot certify
+what a peer will receive. In particular, test explicit bodies with narrower
+nested models and mappings that move a child backward and then forward.
+Compare non-default values after exchange, since defaults can mask omissions.
 
 ## Normalize before sending
 
 Do not forward the original dictionary directly. Validate it into the
-producer's authoritative current model, then render the selected target:
+producer's authoritative current model, then render the selected target.
 
+<!-- pv-doc-test: application-exchange -->
 ```python
 historical_input = {
     "schema_version": "1",
@@ -189,8 +276,9 @@ historical_input = {
 }
 
 normalized = PRODUCER_SCHEMA.validate(historical_input).current_model
-target = select_target_version(PRODUCER_SCHEMA, ("1", "2"))
+target = plan.target_version
 outgoing = PRODUCER_SCHEMA.dump(version=target, data=normalized)
+message = json.dumps(outgoing)
 ```
 
 The outgoing version `2` document contains the effective historical timeout of
@@ -199,12 +287,14 @@ followed by rendering makes defaults explicit under the selected contract
 instead of letting two applications independently guess what an omitted value
 means.
 
-The consumer reads only serialized data:
+The consumer reads the serialized document.
 
+<!-- pv-doc-test: application-exchange -->
 ```python
-received = CONSUMER_SCHEMA.validate(outgoing)
+received = CONSUMER_SCHEMA.validate(json.loads(message))
 config = received.current_model
 
+assert received.source_version == "2"
 assert config.timeout == 5
 assert config.retries == 4
 assert config.telemetry is True
@@ -214,8 +304,9 @@ assert config.telemetry is True
 
 The default document includes `schema_version`. If the transport already owns
 that metadata, render without it and supply the selected version explicitly at
-the consumer boundary:
+the consumer boundary.
 
+<!-- pv-doc-test: application-exchange -->
 ```python
 payload = PRODUCER_SCHEMA.dump(
     version=target,
@@ -223,6 +314,7 @@ payload = PRODUCER_SCHEMA.dump(
     include_version=False,
 )
 received = CONSUMER_SCHEMA.validate(payload, version=target)
+assert received.current_model == config
 ```
 
 When both transport and document metadata are present, they must agree. The
@@ -242,6 +334,10 @@ upgrade. Do not substitute the producer's current version or use
 
 `missing_version` is only for a known legacy document population whose absent
 metadata has one deliberate meaning.
+
+If rendering or consumer validation fails after selection, surface that
+failure. Automatically trying an older label can repeat callbacks and hide
+a contract mismatch.
 
 ## Decide who owns unknown fields
 
@@ -281,6 +377,7 @@ The same primitives support several deployments:
 - **Rolling deployment:** old and new instances exchange the newest exact
   version shared during the rollout.
 
-The integration suite exercises the independent producer/consumer file exchange
-as executable documentation. Capability advertisement and negotiation remain
-application-owned; this workflow requires no library transport API.
+The integration suite runs this recipe and tests a file exchange between
+independent producer and consumer models. Applications own peer identity,
+tested labels, preference order and permission to lose data. The library
+provides the ordered declarations and conversion plans.
