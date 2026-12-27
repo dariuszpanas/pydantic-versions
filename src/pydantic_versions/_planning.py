@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from functools import cache
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
-from pydantic_core import SchemaSerializer, SchemaValidator
+from pydantic_core import SchemaSerializer, SchemaValidator, core_schema
 
 from pydantic_versions._compiler import (
     _CompiledDecoratorNestedFamily,
@@ -16,6 +19,7 @@ from pydantic_versions._compiler import (
     _CompiledVersion,
     _stable_digest,
 )
+from pydantic_versions._runtime_payload import _field_crosses_wire_boundary
 from pydantic_versions._runtime_versioning import _alias_paths
 from pydantic_versions._wire_contract import (
     _annotation_contains_runtime_behavior,
@@ -110,6 +114,7 @@ def _build_planning_catalog(
                     version_descriptions[index],
                     implicit_downgrade=implicit_downgrade,
                     explicit_body=family.versions[index].wire_model,
+                    nested=nested + decorator_nested,
                 ),
                 target_index=index,
             )
@@ -357,6 +362,7 @@ def _render_projections(
     *,
     implicit_downgrade: bool,
     explicit_body: type[BaseModel] | None,
+    nested: tuple[_CompiledNestedFamily | _CompiledDecoratorNestedFamily, ...],
 ) -> tuple[ProjectionDescription, ...]:
     """Include implicit field loss in render plans without inventing declared patches."""
     if explicit_body is None:
@@ -367,27 +373,150 @@ def _render_projections(
     if not _uses_standard_wire_processing(explicit_body, target.model):
         return ()
 
+    managed = {route.path: _implicit_child_model(route, description.label) for route in nested}
+    return tuple(
+        ProjectionDescription(
+            kind="removed",
+            current_field=path[0] if len(path) == 1 else _schema_path(path),
+            historical_field=None,
+            has_default=False,
+        )
+        for path in _implicit_removals(
+            current.model,
+            target.model,
+            explicit_body,
+            managed,
+            by_name=target.model is explicit_body or _wrap_forwards_by_name(),
+            path=(),
+            active=frozenset(),
+        )
+    )
+
+
+@cache
+def _wrap_forwards_by_name() -> bool:
+    """Check whether the metadata wrapper forwards the canonical name override."""
+    # Older pydantic-core releases lose by_name=True when calling a wrap
+    # handler. Probe once with a private schema, never an application model.
+    fields = core_schema.typed_dict_schema(
+        {
+            "name": core_schema.typed_dict_field(
+                core_schema.int_schema(), validation_alias="alias", required=True
+            )
+        }
+    )
+    wrapped = core_schema.no_info_wrap_validator_function(
+        lambda value, handler: handler(value), fields
+    )
+    return SchemaValidator(wrapped).isinstance_python({"name": 1}, by_name=True)
+
+
+def _implicit_child_model(
+    route: _CompiledNestedFamily | _CompiledDecoratorNestedFamily,
+    label: str,
+) -> type[BaseModel] | None:
+    """Return canonical child fields only when they reach the parent unchanged."""
+    child = route.family._compiled_family()
+    index = child.index(route.child_label(label))
+    if isinstance(route, _CompiledNestedFamily):
+        # A non-monotonic mapping can also run an upgrade, which isn't
+        # reflected in the standalone render plan.
+        previous = len(child.versions) - 1
+        for parent, child_label in reversed(route.versions):
+            current = child.index(child_label)
+            if current > previous:
+                return None
+            previous = current
+            if parent == label:
+                break
+    if child.versions[index].wire_model_kind == "explicit" or any(
+        step.kind in ("custom_transition", "nested", "projection")
+        for step in child.catalog.render_plans[index].steps
+    ):
+        return None
+    # Generated document models can introduce synthetic metadata at
+    # multiple depths. The authoritative model has only application fields.
+    return child.model
+
+
+def _plain_model(annotation: Any) -> type[BaseModel] | None:
+    """Only inspect direct model types and unambiguous optional branches."""
+    if get_origin(annotation) in (Union, UnionType):
+        concrete = tuple(arg for arg in get_args(annotation) if arg is not type(None))
+        if len(concrete) != 1:
+            return None
+        annotation = concrete[0]
+    if (
+        isinstance(annotation, type)
+        and issubclass(annotation, BaseModel)
+        and not annotation.__pydantic_root_model__
+    ):
+        return annotation
+    return None
+
+
+def _implicit_removals(
+    current: type[BaseModel],
+    target: type[BaseModel],
+    body: type[BaseModel],
+    managed: dict[tuple[str, ...], type[BaseModel] | None],
+    *,
+    by_name: bool,
+    path: tuple[str, ...],
+    active: frozenset[tuple[int, int]],
+) -> Iterator[tuple[str, ...]]:
+    # Keep the recursion guard local to this branch so repeated siblings
+    # using the same pair of model classes each get their own paths.
+    pair = (id(current), id(target))
+    if pair in active:
+        return
+    active = active | {pair}
+    fields = {
+        name: field
+        for name, field in current.model_fields.items()
+        if _field_crosses_wire_boundary(field)
+    }
+
     # A computed property can expose an excluded field. Compare resolved
     # output names without running application code.
     outputs = {
         field.alias if field.alias is not None else name
-        for name, field in explicit_body.model_computed_fields.items()
+        for name, field in body.model_computed_fields.items()
     }
     restored = outputs | {
-        name
-        for name, field in current.model.model_fields.items()
-        if field.serialization_alias in outputs
+        name for name, field in fields.items() if field.serialization_alias in outputs
     }
 
     # Canonical input uses Python names. An explicit body can also consume those
     # names through validation aliases, including choices and nested paths.
     represented: set[str] = set()
     excluded: set[str] = set()
-    for name, field in target.model.model_fields.items():
-        inputs = {name}
-        for path in _alias_paths(field.validation_alias, fallback=field.alias):
-            if path and isinstance(path[0], str):
-                inputs.add(path[0])
+    children: dict[str, type[BaseModel] | None] = {}
+    # Only the outer wire payload undergoes explicit alias normalization.
+    use_aliases = not path or body.model_config.get("validate_by_alias") is not False
+    use_names = (
+        not path
+        or by_name
+        or body.model_config.get(
+            "validate_by_name", body.model_config.get("populate_by_name", False)
+        )
+    )
+    for name, field in target.model_fields.items():
+        indirect: set[str] = set()
+        aliases = _alias_paths(field.validation_alias, fallback=field.alias) if use_aliases else ()
+        if path and aliases:
+            # Mirror _protect_canonical_names on the nested validation schema.
+            aliases = tuple(
+                alias
+                for alias in aliases
+                if alias == (name,) or alias[0] not in target.model_fields
+            )
+        inputs = {name} if use_names or not aliases else set()
+        for alias in aliases:
+            if alias and isinstance(alias[0], str):
+                inputs.add(alias[0])
+                if len(alias) > 1:
+                    indirect.add(alias[0])
         if (
             field.exclude is True
             and inputs.isdisjoint(restored)
@@ -397,21 +526,36 @@ def _render_projections(
         else:
             represented.update(inputs)
 
-    # Allowed extras survive output and forbidden extras fail validation.
-    ignores_extras = explicit_body.model_config.get("extra") not in ("allow", "forbid")
+        # Follow only one-to-one whole-model inputs. Another consumer
+        # (including an alias path) could preserve a value independently.
+        matches = {key for key in inputs if key in fields}
+        for match in matches:
+            if len(matches) != 1 or match in children or match in indirect or field.exclude is True:
+                children[match] = None
+            else:
+                children[match] = _plain_model(field.annotation)
 
-    # The generated current wire model already omits application-only fields,
-    # including conditional exclusions.
-    return tuple(
-        ProjectionDescription(
-            kind="removed",
-            current_field=name,
-            historical_field=None,
-            has_default=False,
-        )
-        for name in current.model.model_fields
-        if name not in represented and (ignores_extras or name in excluded)
-    )
+    # Allowed extras survive output and forbidden extras fail validation.
+    ignores_extras = body.model_config.get("extra") not in ("allow", "forbid")
+
+    # Emit existing top-level removals first to preserve their step ordinals.
+    for name in fields:
+        if name not in represented and (ignores_extras or name in excluded):
+            yield (*path, name)
+
+    for name, field in fields.items():
+        child = children.get(name)
+        if child is None:
+            continue
+        source = _plain_model(field.annotation)
+        if source is None:
+            continue
+        child_path = (*path, name)
+        source = managed.get(child_path, source)
+        if source is not None and _uses_standard_wire_processing(child, child):
+            yield from _implicit_removals(
+                source, child, child, managed, by_name=by_name, path=child_path, active=active
+            )
 
 
 def _build_render_plan(
