@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retain ordered Python comparisons.
 
 ### Fixed
+- Render plans now account for the final wire projection of each nested
+  family when its mapped labels change direction or repeat. Intermediate
+  field removals no longer cause spurious loss warnings. Nested steps whose
+  semantics change also receive corrected IDs.
 - Project model-instance defaults through each nested family's mapped
   version. Omitted input, rendered defaults and JSON Schema now preserve
   values under historical field names even several levels deep.
