@@ -202,9 +202,16 @@ def _construct_hashable_render_carrier(
     return instance
 
 
+def _validation_schema_type(schema: Mapping[str, Any]) -> str | None:
+    # A field or tagged-union choice named "type" maps to its child schema.
+    # Only string tags identify core schema nodes.
+    tag = schema.get("type")
+    return tag if isinstance(tag, str) else None
+
+
 def _validation_schema_child_keys(schema: Mapping[str, Any]) -> tuple[str, ...]:
     """Return only runtime-validation child-schema keys for one core node."""
-    schema_type = schema.get("type")
+    schema_type = _validation_schema_type(schema)
     if schema_type is None:
         return tuple(schema)
     if schema_type in {"list", "set", "frozenset", "generator"}:
@@ -412,7 +419,7 @@ def _render_validation_schema_model(
 ) -> type[BaseModel] | None:
     if not isinstance(schema, dict):
         return None
-    schema_type = schema.get("type")
+    schema_type = _validation_schema_type(schema)
     if schema_type == "model":
         model = schema.get("cls")
         if isinstance(model, type) and issubclass(model, BaseModel):
@@ -497,7 +504,7 @@ def _clone_render_validation_schema(
     if not isinstance(value, dict):
         return value, 0
 
-    schema_type = value.get("type")
+    schema_type = _validation_schema_type(value)
     child_enum_bridges_allowed = allow_enum_bridges and not (
         schema_type == "model" and value.get("custom_init") is True
     )
@@ -629,6 +636,8 @@ def _clone_render_validation_schema(
         )
     cloned = {key: item for key, (item, _changes) in cloned_items.items()}
     changes = _combined_schema_changes(cloned_items.values())
+    if schema_type is None:
+        return cloned, changes
     if schema_transform is not None:
         cloned, transformed = schema_transform(
             cloned,
