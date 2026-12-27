@@ -34,6 +34,15 @@ Historical patches are applied to this preserved declaration state. A removed
 field is absent, a renamed field uses its historical Python name, and a default
 patch replaces the projected field's required/default/factory state.
 
+Pydantic excludes names starting with `_` from its model fields. Compilation
+raises `UnsupportedWireModelError` for a rename such as
+`field_renamed("id", "_id")` because it could silently discard the identifier
+and substitute a default on input. To preserve a published `_id` key, use a
+public field with `Field(alias="_id")`. If only the historical version uses
+that key, replace its patches with an explicit `wire_model` that declares the
+alias and reproduces the rest of the historical shape. Check existing
+documents for missing values before migrating them.
+
 For the authoritative current model, an explicit `NestedFamily` route supports
 direct and optional child models plus homogeneous `list`, `tuple`, `set`, and
 `frozenset` boundaries. The same boundaries may appear in a multi-segment
@@ -277,7 +286,13 @@ the exact version label rather than an unrestricted string:
 
 - With family-owned metadata, `model_for()` returns a complete document adapter
   for every version, including the current version. The discriminator at the
-  configured path has annotation `Literal[label]` and default `label`.
+  configured path has annotation `Literal[label]` and default `label`. Each
+  component becomes a generated field, so an underscore prefix at any level
+  raises `UnsupportedWireModelError`. To keep a top-level `_version` key,
+  declare a public model field with `Field(alias="_version")` and use
+  `VersionMetadata("_version", owner="model")`. For a nested path with such a
+  key, translate the envelope at the application boundary to preserve the
+  published wire format.
 - With a supported validation-capable direct model-owned metadata field or
   alias, every automatically
   generated version, including the current version, is a distinct document

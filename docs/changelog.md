@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   receive normal message validation.
 
 ### Fixed
+- Compilation now raises `UnsupportedWireModelError` when a historical rename
+  or any component of a family-owned metadata path starts with `_`. Pydantic
+  could silently omit those fields. Use a public field with an alias to keep
+  wire keys such as `_id`. See [Generated Wire Contracts](guide/generated-wire-contracts.md).
 - Updated the typing suppressions in Pydantic test fixtures for the rule
   names used by ty 0.0.103.
 - Reject nested `set` and `frozenset` defaults during compilation when

@@ -35,7 +35,7 @@ from pydantic_versions._wire_contract import (
     _safe_deepcopy,
     _validate_explicit_family_metadata_collision,
     _validate_explicit_wire_model_metadata,
-    _validate_family_metadata_collision,
+    _validate_family_metadata_fields,
     _validate_generated_metadata_aliases,
     _validate_metadata_field_name_collision,
     _validate_model_config,
@@ -97,7 +97,7 @@ def _validate_automatic_wire_model(family: SchemaFamily[Any]) -> None:
     _validate_model_config(family)
     _validate_typed_extras(family)
     _model_metadata_field(family)
-    _validate_family_metadata_collision(family)
+    _validate_family_metadata_fields(family)
 
 
 def _build_model_for_projection(
@@ -280,6 +280,13 @@ def _build_model_for_projection_unchecked(
                 _raise_unsupported(
                     family,
                     "model-owned version metadata must keep one invariant wire location",
+                )
+            if compiled_field.version_name.startswith("_"):
+                _raise_projection_unsupported(
+                    family,
+                    projection,
+                    f"rename target {compiled_field.version_name!r} starts with an underscore "
+                    "and cannot be a Pydantic field. Use an alias on an explicit wire model",
                 )
             attributes["alias"] = None
             attributes["alias_priority"] = None
