@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Repaired grouped Dependabot updates for ty 0.0.97 and Pydantic 2.14.2, and
   audit the complete locked dependency graph without resolving the local
   project again through YAGA.
+- Corrected render plans that reported `exact` when an explicit historical
+  model ignored or unconditionally excluded current fields on an implicit
+  downgrade. Plans now identify dropped fields and propagate `lossy` to parents.
 
 ## [1.0.4] - 2026-10-25
 

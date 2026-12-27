@@ -13,6 +13,8 @@ from pydantic_versions._compiler import (
     _CompiledVersion,
     _stable_digest,
 )
+from pydantic_versions._runtime_versioning import _alias_paths
+from pydantic_versions._wire_contract import _model_has_model_serializer
 from pydantic_versions.declarations import VersionPath
 from pydantic_versions.exceptions import SchemaCompilationError
 from pydantic_versions.inspection import (
@@ -28,6 +30,8 @@ from pydantic_versions.inspection import (
 )
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from pydantic_versions.family import SchemaFamily
 
 _ROOT_PATH = "$"
@@ -277,6 +281,52 @@ def _build_validation_plan(
     )
 
 
+def _render_projections(
+    current: _CompiledVersion,
+    target: _CompiledVersion,
+    route: tuple[_CompiledTransition, ...],
+    *,
+    explicit_body: type[BaseModel] | None,
+) -> tuple[ProjectionDescription, ...]:
+    """Include implicit field loss in render plans without inventing declared patches."""
+    if explicit_body is None:
+        return _describe_version(target).projections
+    if any(edge.downgrade_kind != "implicit_identity" for edge in route):
+        # A custom downgrade can encode multiple current fields in a single target field.
+        return ()
+
+    # Canonical input uses Python names. An explicit body can also consume those
+    # names through validation aliases, including choices and nested paths.
+    represented: set[str] = set()
+    excluded: set[str] = set()
+    for name, field in target.model.model_fields.items():
+        inputs = excluded if field.exclude is True else represented
+        inputs.add(name)
+        for path in _alias_paths(field.validation_alias, fallback=field.alias):
+            if path and isinstance(path[0], str):
+                inputs.add(path[0])
+
+    # A body serializer can emit excluded values. Conditional exclusions also
+    # depend on application code and cannot prove unconditional loss.
+    if excluded and _model_has_model_serializer(explicit_body):
+        represented.update(excluded)
+    # Allowed extras survive output and forbidden extras fail validation.
+    ignores_extras = explicit_body.model_config.get("extra") not in ("allow", "forbid")
+
+    # The generated current wire model already omits application-only fields,
+    # including conditional exclusions.
+    return tuple(
+        ProjectionDescription(
+            kind="removed",
+            current_field=name,
+            historical_field=None,
+            has_default=False,
+        )
+        for name in current.model.model_fields
+        if name not in represented and (ignores_extras or name in excluded)
+    )
+
+
 def _build_render_plan(
     family: SchemaFamily[Any],
     versions: tuple[_CompiledVersion, ...],
@@ -303,8 +353,8 @@ def _build_render_plan(
         )
     ]
 
-    route = tuple(enumerate(transitions[target_index:], start=target_index))
-    for edge_index, transition in reversed(route):
+    route = transitions[target_index:]
+    for edge_index, transition in reversed(tuple(enumerate(route, start=target_index))):
         steps.extend(
             _nested_steps(
                 family,
@@ -354,7 +404,12 @@ def _build_render_plan(
             direction="downgrade",
             source_version=target_label,
             target_version=target_label,
-            descriptions=_describe_version(target).projections,
+            descriptions=_render_projections(
+                versions[-1],
+                target,
+                route,
+                explicit_body=family.versions[target_index].wire_model,
+            ),
             render=True,
         )
     )
@@ -591,9 +646,11 @@ def _nested_route_semantics(
                 )
             )
             risks.append(transition.downgrade_semantics)
+        # Reuse the child's target projection, separate from transition risks
+        # above because a nested route can start at an intermediate version.
         if any(
-            description.kind == "removed"
-            for description in _describe_version(compiled.versions[target_index]).projections
+            step.kind == "projection" and step.semantics == "lossy"
+            for step in compiled.catalog.render_plans[target_index].steps
         ):
             risks.append("lossy")
         default = "exact"
