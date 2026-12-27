@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated ty to 0.0.97 and retained narrow typing exceptions for intentional
   Pydantic runtime fixtures. Policy tests verify that unsigned bot-like commits
   receive normal message validation.
+- Canonical validation now preserves each declared field's value when input
+  aliases overlap, including swapped names, shared paths and explicit
+  historical bodies. Raw input still follows Pydantic's alias policy.
 
 ### Fixed
 - Compilation now raises `UnsupportedWireModelError` when a historical rename

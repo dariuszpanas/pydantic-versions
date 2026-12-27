@@ -180,7 +180,7 @@ class _CompiledFamilyRuntimeCache:
         self.adapter: object | None = None
         self.guarded_adapter: object | None = None
         self.canonical_adapters: dict[
-            tuple[type[BaseModel], bool, bool],
+            tuple[type[BaseModel], bool, bool, bool],
             tuple[object, object | None],
         ] = {}
         self.lock = Lock()

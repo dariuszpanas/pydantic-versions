@@ -614,12 +614,10 @@ def test_alias_path_does_not_overwrite_a_scalar_intermediate_field() -> None:
     )
     raw = {"envelope": "preserve-me", "value": 7}
 
-    with pytest.raises(ValidationError) as exc_info:
-        family.validate(raw, version="1")
-
-    assert [(error["type"], error["loc"]) for error in exc_info.value.errors()] == [
-        ("missing", ("envelope", "value")),
-    ]
+    result = family.validate(raw, version="1")
+    assert result.source_model.model_dump() == raw
+    assert result.current_model.model_dump() == raw
+    assert family.dump(data=result.current_model, version="1") == raw
     assert raw == {"envelope": "preserve-me", "value": 7}
 
 

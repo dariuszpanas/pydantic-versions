@@ -124,6 +124,7 @@ def _validate_canonical_model[T: BaseModel](
         cache=cache,
         guard_collections=guard_collections,
         materialized_models=bool(materialized_model_ids),
+        canonical_names=by_name is True,
     )
     if adapter is None:
         try:
@@ -165,6 +166,7 @@ def _revalidate_canonical_model_instance[T: BaseModel](
         cache=cache,
         guard_collections=False,
         materialized_models=False,
+        canonical_names=False,
     )
     if adapter is None:
         return model.model_validate(value)
@@ -213,9 +215,11 @@ def _canonical_validation_adapter(
     cache: _CompiledFamilyRuntimeCache | None,
     guard_collections: bool,
     materialized_models: bool,
+    canonical_names: bool,
 ) -> SchemaValidator | None:
     core_schema_identity = model.__pydantic_core_schema__
-    cache_key = (model, guard_collections, materialized_models)
+    # Instance revalidation follows the original model's alias policy.
+    cache_key = (model, guard_collections, materialized_models, canonical_names)
     if cache is not None:
         cached = cache.canonical_adapters.get(cache_key)
         if cached is not None and cached[0] is core_schema_identity:
@@ -228,6 +232,7 @@ def _canonical_validation_adapter(
                 model,
                 guard_collections=guard_collections,
                 materialized_models=materialized_models,
+                canonical_names=canonical_names,
             )
             cache.canonical_adapters[cache_key] = (core_schema_identity, adapter)
             return adapter
@@ -235,6 +240,7 @@ def _canonical_validation_adapter(
         model,
         guard_collections=guard_collections,
         materialized_models=materialized_models,
+        canonical_names=canonical_names,
     )
 
 
@@ -243,12 +249,14 @@ def _build_canonical_validation_adapter(
     *,
     guard_collections: bool,
     materialized_models: bool,
+    canonical_names: bool,
 ) -> SchemaValidator | None:
     schema, changes = _build_canonical_validation_schema(
         model,
         family_name=model.__qualname__,
         bypass_materialized_models=materialized_models,
         guard_collections=guard_collections,
+        canonical_names=canonical_names,
     )
     if not changes:
         return None
@@ -264,6 +272,7 @@ def _build_canonical_validation_schema(
     family_name: str,
     bypass_materialized_models: bool,
     guard_collections: bool,
+    canonical_names: bool = True,
 ) -> tuple[core_schema.CoreSchema, int]:
     """Build one canonical schema, enabling app tracing only when required."""
     instrument_applications = guard_collections
@@ -275,6 +284,7 @@ def _build_canonical_validation_schema(
             _canonical_validation_schema_transform,
             guard_collections=guard_collections,
             instrument_applications=instrument_applications,
+            canonical_names=canonical_names,
         ),
     )
     if not instrument_applications and changes & _ENUM_UNION_CHANGE:
@@ -286,6 +296,7 @@ def _build_canonical_validation_schema(
                 _canonical_validation_schema_transform,
                 guard_collections=guard_collections,
                 instrument_applications=True,
+                canonical_names=canonical_names,
             ),
         )
     if changes:
@@ -318,9 +329,18 @@ def _canonical_validation_schema_transform(
     *,
     guard_collections: bool,
     instrument_applications: bool,
+    canonical_names: bool,
 ) -> tuple[dict[str, Any], int]:
     """Add only canonical-input bridges local to authoritative schema nodes."""
     schema_type = schema.get("type")
+    if canonical_names:
+        if schema_type in ("model-fields", "typed-dict"):
+            if _protect_canonical_names(schema["fields"]):
+                return schema, _STRUCTURAL_CHANGE
+        elif schema_type == "dataclass-args":
+            fields = {field["name"]: field for field in schema["fields"]}
+            if _protect_canonical_names(fields):
+                return schema, _STRUCTURAL_CHANGE
     if allow_enum_bridges and schema_type == "function-after":
         enum_values = _enum_values(schema)
         if enum_values is not None:
@@ -415,6 +435,34 @@ def _canonical_validation_schema_transform(
             )
         return instrumented, 0
     return schema, 0
+
+
+def _protect_canonical_names(fields: dict[str, Any]) -> bool:
+    """Keep a validated field's value out of other alias lookups.
+
+    Pydantic still tries aliases first with by_name=True. Only edit the
+    private validation schema, including nested models. Source validation
+    must continue to respect the original alias precedence.
+    """
+    changed = False
+    for name, field in fields.items():
+        alias = field.get("validation_alias")
+        if not alias:
+            continue
+        # Core schemas encode a string, one path, or a list of choices.
+        if isinstance(alias, str):
+            paths = [[alias]]
+        else:
+            paths = alias if isinstance(alias[0], list) else [alias]
+        safe = [path for path in paths if path == [name] or path[0] not in fields]
+        if len(safe) == len(paths):
+            continue
+        changed = True
+        if safe:
+            field["validation_alias"] = safe
+        else:
+            del field["validation_alias"]
+    return changed
 
 
 def _wrap_validation_schema(callback: Any, schema: dict[str, Any]) -> dict[str, Any]:

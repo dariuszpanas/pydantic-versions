@@ -29,7 +29,11 @@ from pydantic_versions._compiler import (
     _stable_digest,
     _VersionProjection,
 )
-from pydantic_versions._runtime_versioning import _remove_version_field, _to_version_names
+from pydantic_versions._runtime_versioning import (
+    _alias_paths,
+    _remove_version_field,
+    _to_version_names,
+)
 from pydantic_versions._wire_contract import (
     _CUSTOM_MODEL_HOOKS,
     _KNOWN_CONFIG_KEYS,
@@ -998,7 +1002,60 @@ def _project_nested_model_default_value(
         )
     target_fields = set(target_model.model_fields)
     fields_set = {name for name in value.model_fields_set if name in target_fields}
-    return target_model.model_construct(_fields_set=fields_set, **projected)
+    return _construct_projected_default(target_model, projected, fields_set, owner=owner)
+
+
+def _construct_projected_default(
+    model: type[BaseModel],
+    projected: dict[str, Any],
+    fields_set: set[str],
+    *,
+    owner: SchemaFamily[Any],
+    document: bool = False,
+) -> BaseModel:
+    """Construct a checked projection without looking up a canonical value by alias."""
+    overlaps = any(
+        path != (name,) and path[0] in projected
+        for name, field in model.model_fields.items()
+        for alias in (field.alias, field.validation_alias)
+        for path in _alias_paths(alias)
+    )
+    if not overlaps:
+        return model.model_construct(_fields_set=fields_set, **projected)
+    if document:
+        adapter = cast(Any, model)
+        body = _construct_projected_default(
+            adapter._document_body_model,
+            projected,
+            fields_set,
+            owner=owner,
+        )
+        return adapter._from_document_body(body)
+    if (
+        model.__pydantic_post_init__
+        or model.__new__ is not object.__new__
+        or _first_defining_class(model, "model_construct") is not BaseModel
+    ):
+        _raise_unsupported(
+            owner,
+            "a nested default with overlapping aliases requires custom model construction",
+        )
+    # Both callers check missing factories before reaching this point. Only
+    # the generated family metadata factory can run here.
+    values: dict[str, Any] = {}
+    for name, field in model.model_fields.items():
+        if name in projected:
+            values[name] = projected[name]
+        elif not field.is_required():
+            values[name] = field.get_default(call_default_factory=True)
+    instance = object.__new__(model)
+    object.__setattr__(instance, "__dict__", values)
+    object.__setattr__(instance, "__pydantic_fields_set__", fields_set)
+    object.__setattr__(
+        instance, "__pydantic_extra__", {} if model.model_config.get("extra") == "allow" else None
+    )
+    object.__setattr__(instance, "__pydantic_private__", None)
+    return instance
 
 
 def _project_nested_default_member(
@@ -1235,4 +1292,14 @@ def _project_child_default_value(
             "a nested model default would execute default factories during compilation: "
             f"{', '.join(factory_fields)}",
         )
-    return target_model.model_construct(_fields_set=set(projected), **projected)
+    return _construct_projected_default(
+        target_model,
+        projected,
+        set(projected),
+        owner=owner,
+        document=(
+            target_version.wire_model_kind == "explicit"
+            and metadata is not None
+            and metadata.owner == "family"
+        ),
+    )
