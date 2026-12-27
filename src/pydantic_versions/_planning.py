@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
+from pydantic_core import SchemaSerializer, SchemaValidator
 
 from pydantic_versions._compiler import (
     _CompiledDecoratorNestedFamily,
@@ -16,7 +17,11 @@ from pydantic_versions._compiler import (
     _stable_digest,
 )
 from pydantic_versions._runtime_versioning import _alias_paths
-from pydantic_versions._wire_contract import _first_defining_class, _model_has_model_serializer
+from pydantic_versions._wire_contract import (
+    _annotation_contains_runtime_behavior,
+    _decorators_have_behavior,
+    _first_defining_class,
+)
 from pydantic_versions.declarations import VersionPath
 from pydantic_versions.exceptions import SchemaCompilationError
 from pydantic_versions.inspection import (
@@ -281,13 +286,26 @@ def _build_validation_plan(
     )
 
 
-def _can_remap_input(body: type[BaseModel]) -> bool:
-    """Whole-model input hooks run before Pydantic discards undeclared keys."""
-    decorators = body.__pydantic_decorators__
-    return body.__pydantic_custom_init__ or any(
-        validator.info.mode in ("before", "wrap")
-        for group in (decorators.model_validators, decorators.root_validators)
-        for validator in group.values()
+def _uses_standard_wire_processing(body: type[BaseModel], target: type[BaseModel]) -> bool:
+    """Require ordinary Pydantic input and output before inferring a removal."""
+    # The explicit body supplies the schema and callbacks. The family-owned
+    # document adapter, when present, owns the actual public entry points.
+    return (
+        _first_defining_class(body, "__get_pydantic_core_schema__") is BaseModel
+        and _first_defining_class(body, "__new__") is object
+        and _first_defining_class(body, "__getattribute__") is object
+        and not body.__pydantic_custom_init__
+        and not body.__pydantic_post_init__
+        and not _decorators_have_behavior(body)
+        and _first_defining_class(target, "model_validate") is BaseModel
+        and _first_defining_class(target, "model_dump") is BaseModel
+        and type(target.__pydantic_validator__) is SchemaValidator
+        and type(target.__pydantic_serializer__) is SchemaSerializer
+        and not any(
+            field.default_factory_takes_validated_data
+            or _annotation_contains_runtime_behavior(field.rebuild_annotation(), seen=set())
+            for field in body.model_fields.values()
+        )
     )
 
 
@@ -304,26 +322,15 @@ def _render_projections(
     if any(edge.downgrade_kind != "implicit_identity" for edge in route):
         # A custom downgrade can encode multiple current fields in a single target field.
         return ()
-    schema_owner = _first_defining_class(explicit_body, "__get_pydantic_core_schema__")
-    if schema_owner is not None and schema_owner is not BaseModel:
-        # A direct or inherited core schema hook can replace both validation
-        # and serialization. Declared fields alone cannot prove a removal.
+    if not _uses_standard_wire_processing(explicit_body, target.model):
         return ()
 
-    # A computed property can expose an excluded field. A whole-model input
-    # hook can also route an otherwise ignored key to a serialized field.
-    # Compare resolved output names without running application code.
-    remaps_input = _can_remap_input(explicit_body)
+    # A computed property can expose an excluded field. Compare resolved
+    # output names without running application code.
     outputs = {
         field.alias if field.alias is not None else name
         for name, field in explicit_body.model_computed_fields.items()
     }
-    if remaps_input:
-        outputs.update(
-            field.serialization_alias if field.serialization_alias is not None else name
-            for name, field in explicit_body.model_fields.items()
-            if field.exclude is not True
-        )
     restored = outputs | {
         name
         for name, field in current.model.model_fields.items()
@@ -332,7 +339,7 @@ def _render_projections(
 
     # Canonical input uses Python names. An explicit body can also consume those
     # names through validation aliases, including choices and nested paths.
-    represented = restored.copy() if remaps_input else set()
+    represented: set[str] = set()
     excluded: set[str] = set()
     for name, field in target.model.model_fields.items():
         inputs = {name}
@@ -348,12 +355,6 @@ def _render_projections(
         else:
             represented.update(inputs)
 
-    # A model serializer controls all output names, so field exclusions
-    # alone cannot establish which accepted inputs are lost.
-    if (excluded or remaps_input) and _model_has_model_serializer(explicit_body):
-        if remaps_input:
-            return ()
-        represented.update(excluded)
     # Allowed extras survive output and forbidden extras fail validation.
     ignores_extras = explicit_body.model_config.get("extra") not in ("allow", "forbid")
 

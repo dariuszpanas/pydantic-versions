@@ -12,13 +12,16 @@ from typing import Annotated, Any, cast
 
 import pytest
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AliasPath,
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
     computed_field,
     create_model,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -736,6 +739,137 @@ def test_explicit_core_schema_hook_owns_input_and_output(inherited: bool) -> Non
         name="core_schema_input",
         versions=(
             SchemaVersion("1", wire_model=Inherited if inherited else Legacy),
+            SchemaVersion("2"),
+        ),
+        version_metadata=None,
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert calls == []
+    assert family.dump(data=NestedPlanChild(value=9), version="1") == {"value": 9}
+    assert calls == [9]
+
+
+@pytest.mark.parametrize("entry", ["model_validate", "__pydantic_validator__"])
+def test_explicit_validation_entry_can_preserve_a_remapped_key(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    class Legacy(BaseModel):
+        stored: int = Field(serialization_alias="value")
+
+    def remap(data: dict[str, Any]) -> dict[str, Any]:
+        calls.append(data["value"])
+        return {"stored": data["value"]}
+
+    if entry == "model_validate":
+        original = Legacy.model_validate
+
+        def validate(_cls: type[Legacy], data: Any, **kwargs: Any) -> Legacy:
+            return original(remap(data), **kwargs)
+
+        monkeypatch.setattr(Legacy, entry, classmethod(validate))
+    else:
+        validator = Legacy.__pydantic_validator__
+
+        class Validator:
+            def validate_python(self, data: Any, **kwargs: Any) -> Any:
+                return validator.validate_python(remap(data), **kwargs)
+
+        monkeypatch.setattr(Legacy, entry, Validator())
+
+    family = SchemaFamily(
+        model=NestedPlanChild,
+        name="custom_validation",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+        version_metadata=None,
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert calls == []
+    assert family.dump(data=NestedPlanChild(value=9), version="1") == {"value": 9}
+    assert calls == [9]
+
+
+@pytest.mark.parametrize("entry", ["model_dump", "__pydantic_serializer__"])
+def test_explicit_serialization_entry_can_restore_an_excluded_key(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    class Legacy(BaseModel):
+        value: int = Field(exclude=True)
+
+    def restore(instance: Legacy, **_kwargs: Any) -> dict[str, int]:
+        calls.append(instance.value)
+        return {"value": instance.value}
+
+    if entry == "model_dump":
+        monkeypatch.setattr(Legacy, entry, restore)
+    else:
+
+        class Serializer:
+            def to_python(self, instance: Legacy, **kwargs: Any) -> Any:
+                return restore(instance, **kwargs)
+
+        monkeypatch.setattr(Legacy, entry, Serializer())
+
+    family = SchemaFamily(
+        model=NestedPlanChild,
+        name="custom_output",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+        version_metadata=None,
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert calls == []
+    assert family.dump(data=NestedPlanChild(value=9), version="1") == {"value": 9}
+    assert calls == [9]
+
+
+def test_explicit_field_validator_can_retain_an_excluded_value() -> None:
+    class Legacy(BaseModel):
+        value: int = Field(exclude=True)
+        stored: int = Field(default=0, validate_default=True, serialization_alias="value")
+
+        @field_validator("stored")
+        @classmethod
+        def retain_value(cls, _value: int, info: ValidationInfo) -> int:
+            return info.data["value"]
+
+    family = SchemaFamily(
+        model=NestedPlanChild,
+        name="custom_field_validation",
+        versions=(SchemaVersion("1", wire_model=Legacy), SchemaVersion("2")),
+    )
+    assert family.plan_render("1").semantics == "exact"
+    assert family.dump(data=NestedPlanChild(value=9), version="1")["value"] == 9
+
+
+@pytest.mark.parametrize("use_factory", [False, True])
+def test_explicit_field_callbacks_can_retain_validated_input(use_factory: bool) -> None:
+    calls: list[int] = []
+
+    def copy_value(data: dict[str, Any]) -> int:
+        calls.append(data["value"])
+        return data["value"]
+
+    def retain_value(_value: int, info: ValidationInfo) -> int:
+        return copy_value(info.data)
+
+    class WithFactory(BaseModel):
+        value: int = Field(exclude=True)
+        stored: int = Field(default_factory=copy_value, serialization_alias="value")
+
+    class WithValidator(BaseModel):
+        value: int = Field(exclude=True)
+        stored: Annotated[int, AfterValidator(retain_value)] = Field(
+            0, validate_default=True, serialization_alias="value"
+        )
+
+    family = SchemaFamily(
+        model=NestedPlanChild,
+        name="field_callback",
+        versions=(
+            SchemaVersion("1", wire_model=WithFactory if use_factory else WithValidator),
             SchemaVersion("2"),
         ),
         version_metadata=None,
