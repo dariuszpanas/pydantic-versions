@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Made validation and rendering support fields and discriminated union tags
+  named `type`, including those in nested models.
 - Upgraded YAGA tooling, policies (`required-version = ">=0.7.0"`), and the
   pinned `Commit Messages` GitHub Action to Rust-based YAGA 0.7.0, removing the
   `<0.6.0` upper bound and updating trusted-config policy tests for the native
