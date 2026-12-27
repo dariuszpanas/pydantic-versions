@@ -14,6 +14,7 @@ import pydantic_versions._runtime_render as runtime_render
 import pydantic_versions.family as family_module
 from pydantic_versions import (
     NestedFamily,
+    PlanStep,
     SchemaCompilationError,
     SchemaFamily,
     SchemaFamilySelectionError,
@@ -156,6 +157,30 @@ def test_discarded_model_owned_default_families_are_collectable() -> None:
     gc.collect()
 
     assert all(reference() is None for reference in references)
+
+
+def test_shared_steps_do_not_retain_models_or_outlive_their_plans() -> None:
+    def compile_temporary_family() -> tuple[PlanStep, _ModelRef, _ModelRef]:
+        class Temporary(BaseModel):
+            value: int
+
+        family = SchemaFamily(
+            model=Temporary,
+            name="temporary_history",
+            versions=(SchemaVersion("1"), SchemaVersion("2"), SchemaVersion("3")),
+        )
+        shared = family.plan_validation("1").steps[-2]
+        assert shared is family.plan_validation("2").steps[-2]
+        return shared, weakref.ref(Temporary), weakref.ref(family.model_for("1"))
+
+    step, model, wire = compile_temporary_family()
+    gc.collect()
+    assert model() is None
+    assert wire() is None
+    reference = weakref.ref(step)
+    del step
+    gc.collect()
+    assert reference() is None
 
 
 def test_default_family_selection_is_isolated_to_the_exact_model_class() -> None:

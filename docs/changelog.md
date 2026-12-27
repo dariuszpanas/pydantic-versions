@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Reduced compilation time and memory use for long version histories by
+  sharing immutable steps across one family's validation and render plans.
+  Step IDs, ordering and serialized plans remain unchanged.
 - Made validation and rendering support fields and discriminated union tags
   named `type`, including those in nested models.
 - Upgraded YAGA tooling, policies (`required-version = ">=0.7.0"`), and the
