@@ -7,7 +7,7 @@ from functools import partial
 from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, create_model
-from pydantic_core import SchemaValidator, core_schema
+from pydantic_core import PydanticUndefined, SchemaValidator, core_schema
 
 from pydantic_versions._compiler import _CompiledFamily
 from pydantic_versions._runtime_payload import _HashableCanonicalMapping
@@ -120,6 +120,7 @@ _ENUM_UNION_CHANGE = 4
 _APPLICATION_VALIDATOR_CHANGE = 8
 _CARRIER_UNWRAP_CHANGE = 16
 _OPAQUE_HASH_CHANGE = 32
+_ALIAS_CHANGE = 64
 type _SchemaChanges = int
 type _ValidationSchemaTransform = Callable[
     [dict[str, Any], _SchemaChanges, bool, bool],
@@ -156,6 +157,7 @@ def _build_adapted_validation_schema(
             hash_required=False,
             allow_enum_bridges=True,
             bypass_materialized_models=bypass_materialized_models,
+            native_definitions=[],
             schema_transform=schema_transform,
         )
         if all(
@@ -465,6 +467,43 @@ def _render_validation_schema_model(
     return None
 
 
+class _UseNativeDefault:
+    """Sentinel for an omitted field in the private validation schema."""
+
+
+def _validate_supplied(value: Any, handler: Any) -> Any:
+    return value if value is _UseNativeDefault else handler(value)
+
+
+def _validate_default(value: Any, handler: Any) -> Any:
+    return handler(PydanticUndefined) if value is _UseNativeDefault else value
+
+
+def _native_default_schema(value: Any, definitions: list[core_schema.CoreSchema]) -> Any:
+    """Keep raw defaults outside the canonical adapter's by_name override."""
+    if isinstance(value, list):
+        return [_native_default_schema(item, definitions) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_native_default_schema(item, definitions) for item in value)
+    if not isinstance(value, dict):
+        return value
+    if value.get("type") in ("model", "typed-dict", "dataclass", "definition-ref"):
+        # Preserve Pydantic's own name/alias policy at the nested boundary.
+        # An inline validator would inherit by_name=True from its parent.
+        schema = cast(core_schema.CoreSchema, value)
+        if definitions:
+            schema = core_schema.definitions_schema(schema, definitions)
+        validator = SchemaValidator(schema)
+        return core_schema.no_info_plain_validator_function(validator.validate_python)
+    native = dict(value)
+    if isinstance(value.get("ref"), str):
+        native.pop("ref")
+    for key in _validation_schema_child_keys(value):
+        if key in value:
+            native[key] = _native_default_schema(value[key], definitions)
+    return native
+
+
 def _clone_render_validation_schema(
     value: Any,
     *,
@@ -477,6 +516,7 @@ def _clone_render_validation_schema(
     hash_required: bool,
     allow_enum_bridges: bool,
     bypass_materialized_models: bool,
+    native_definitions: list[core_schema.CoreSchema],
     schema_transform: _ValidationSchemaTransform | None,
 ) -> tuple[Any, _SchemaChanges]:
     """Clone an authoritative schema and bridge changed model definitions."""
@@ -493,6 +533,7 @@ def _clone_render_validation_schema(
                 hash_required=hash_required,
                 allow_enum_bridges=allow_enum_bridges,
                 bypass_materialized_models=bypass_materialized_models,
+                native_definitions=native_definitions,
                 schema_transform=schema_transform,
             )
             for item in value
@@ -525,6 +566,7 @@ def _clone_render_validation_schema(
                 hash_required=False,
                 allow_enum_bridges=child_enum_bridges_allowed,
                 bypass_materialized_models=bypass_materialized_models,
+                native_definitions=native_definitions,
                 schema_transform=schema_transform,
             )
             unwrapped = core_schema.no_info_before_validator_function(
@@ -546,6 +588,7 @@ def _clone_render_validation_schema(
             )
     if schema_type == "definitions":
         definitions = []
+        native_definitions = [*native_definitions, *value.get("definitions", [])]
         for definition in value.get("definitions", []):
             if isinstance(definition, dict) and definition.get("ref") in reachable_references:
                 cloned_definition, _changes = _clone_render_validation_schema(
@@ -559,6 +602,7 @@ def _clone_render_validation_schema(
                     hash_required=False,
                     allow_enum_bridges=child_enum_bridges_allowed,
                     bypass_materialized_models=bypass_materialized_models,
+                    native_definitions=native_definitions,
                     schema_transform=schema_transform,
                 )
                 definitions.append(cloned_definition)
@@ -575,6 +619,7 @@ def _clone_render_validation_schema(
             hash_required=hash_required,
             allow_enum_bridges=child_enum_bridges_allowed,
             bypass_materialized_models=bypass_materialized_models,
+            native_definitions=native_definitions,
             schema_transform=schema_transform,
         )
         cloned = dict(value)
@@ -632,6 +677,7 @@ def _clone_render_validation_schema(
             hash_required=key in propagate_hash_keys,
             allow_enum_bridges=child_enum_bridges_allowed,
             bypass_materialized_models=bypass_materialized_models,
+            native_definitions=native_definitions,
             schema_transform=schema_transform,
         )
     cloned = {key: item for key, (item, _changes) in cloned_items.items()}
@@ -646,6 +692,28 @@ def _clone_render_validation_schema(
             hash_required,
         )
         changes |= transformed
+    if schema_type == "default" and changes & _ALIAS_CHANGE:
+        # Defaults are raw input. Let the original Pydantic default node run
+        # in the same validation frame so factories and field validators see
+        # sibling values, and errors retain their original field locations.
+        default_schema = core_schema.with_default_schema(
+            core_schema.chain_schema(
+                [
+                    core_schema.no_info_wrap_validator_function(
+                        _validate_supplied, cloned["schema"]
+                    ),
+                    core_schema.no_info_wrap_validator_function(
+                        _validate_default, _native_default_schema(value, native_definitions)
+                    ),
+                ]
+            ),
+            default=_UseNativeDefault,
+            validate_default=True,
+            on_error=value.get("on_error"),
+            strict=value.get("strict"),
+            ref=value.get("ref"),
+        )
+        cloned = cast(dict[str, Any], default_schema)
     if schema_type == "model" and changes:
         model = value.get("cls")
         if not isinstance(model, type) or not issubclass(model, BaseModel):
