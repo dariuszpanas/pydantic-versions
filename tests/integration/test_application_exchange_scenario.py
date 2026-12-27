@@ -318,6 +318,43 @@ def test_exchange_rejects_unavailable_optional_child_without_running_callbacks(
         producer.dump(version="1", data=Config())
 
 
+def test_exchange_detects_final_child_loss_after_a_change_of_direction() -> None:
+    class Feature(BaseModel):
+        enabled: bool = False
+
+    class Config(BaseModel):
+        feature: Feature
+
+    child = SchemaFamily(
+        model=Feature,
+        name="feature",
+        versions=(
+            SchemaVersion("old"),
+            SchemaVersion("middle", patches=(field_removed("enabled"),)),
+            SchemaVersion("now"),
+        ),
+    )
+    producer = SchemaFamily(
+        model=Config,
+        name=SCHEMA_ID,
+        versions=(SchemaVersion("legacy"), SchemaVersion("stable"), SchemaVersion("current")),
+        nested=(
+            NestedFamily("feature", child, {"legacy": "middle", "stable": "old", "current": "now"}),
+        ),
+    )
+    peer = _consumer_capabilities(("legacy",))
+    verified = frozenset({"legacy"})
+    with pytest.raises(NoCompatibleSchemaVersionError):
+        select_render_plan(producer, peer, verified=verified)
+
+    plan = select_render_plan(producer, peer, verified=verified, allow_lossy=True)
+    assert (plan.target_version, plan.semantics) == ("legacy", "lossy")
+    original = Config(feature=Feature(enabled=True))
+    document = producer.dump(version=plan.target_version, data=original)
+    assert document == {"schema_version": "legacy", "feature": {}}
+    assert producer.validate(document).current_model.feature.enabled is False
+
+
 def test_exchange_propagates_compilation_errors() -> None:
     broken = SchemaFamily(
         model=ProducerConfig,

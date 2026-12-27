@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from pydantic_versions.family import SchemaFamily
 
 _ROOT_PATH = "$"
+type _ProjectionLoss = Literal["declared", "inferred"] | None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,49 @@ class _PlanningCatalog:
     inventory: SchemaInventory
     validation_plans: tuple[ConversionPlan, ...]
     render_plans: tuple[ConversionPlan, ...]
+    projection_losses: tuple[_ProjectionLoss, ...]
+
+
+@dataclass(frozen=True)
+class _NestedStep:
+    transition: PlanStep
+    projected: PlanStep
+    loss: _ProjectionLoss
+
+
+class _RenderRoute:
+    """Build successive routes without projecting intermediate child labels."""
+
+    def __init__(self, current: PlanStep) -> None:
+        self.steps = [current]
+        self.projected: dict[str, tuple[int, _NestedStep]] = {}
+        self.implicit = True
+
+    def _remove_projection(self, path: str) -> None:
+        previous = self.projected.pop(path, None)
+        if previous is not None:
+            index, child = previous
+            self.steps[index] = child.transition
+
+    def extend(self, children: tuple[_NestedStep, ...], edge: PlanStep) -> None:
+        if self.implicit and edge.kind == "custom_transition":
+            # Parent callbacks can repack a child's fields, even on edges
+            # that leave its mapped label unchanged.
+            self.implicit = False
+            for path, (_, child) in tuple(self.projected.items()):
+                if child.loss == "inferred":
+                    self._remove_projection(path)
+        for child in children:
+            path = child.transition.schema_path
+            # Only the last change at this path owns the final wire projection.
+            # Repeated labels have no step, so their earlier projection stays.
+            self._remove_projection(path)
+            if child.loss == "declared" or (self.implicit and child.loss == "inferred"):
+                self.projected[path] = (len(self.steps), child)
+                self.steps.append(child.projected)
+            else:
+                self.steps.append(child.transition)
+        self.steps.append(edge)
 
 
 def _build_planning_catalog(
@@ -73,23 +117,25 @@ def _build_planning_catalog(
     # validation route and one after the render route. Only the plan tuples
     # copy references. The frozen steps belong to this compilation alone.
     validation_route = (_current_validation_step(family, operation="validate"),)
-    render_route = (_current_validation_step(family, operation="render"),)
+    render_route = _RenderRoute(_current_validation_step(family, operation="render"))
+    projection_losses: list[_ProjectionLoss] = []
     validation_plans: list[ConversionPlan] = []
     render_plans: list[ConversionPlan] = []
-    implicit_downgrade = True
     for index in reversed(range(len(versions))):
         if index < len(transitions):
             edge = transitions[index]
-            validation_route = (
-                _edge_steps(
-                    family, edge, nested, decorator_nested, operation="validate", ordinal=index
-                )
-                + validation_route
+            children, upgrade = _edge_steps(
+                family, edge, nested, decorator_nested, operation="validate", ordinal=index
             )
-            render_route += _edge_steps(
+            validation_route = (
+                *(child.transition for child in children),
+                upgrade,
+                *validation_route,
+            )
+            children, downgrade = _edge_steps(
                 family, edge, nested, decorator_nested, operation="render", ordinal=index
             )
-            implicit_downgrade &= edge.downgrade_kind == "implicit_identity"
+            render_route.extend(children, downgrade)
 
         validation_plans.append(
             _build_validation_plan(
@@ -103,21 +149,34 @@ def _build_planning_catalog(
             _build_render_plan(
                 family,
                 versions,
-                render_route,
+                tuple(render_route.steps),
                 projections=_render_projections(
                     versions[-1],
                     versions[index],
                     version_descriptions[index],
-                    implicit_downgrade=implicit_downgrade,
+                    implicit_downgrade=render_route.implicit,
                     explicit_body=family.versions[index].wire_model,
                 ),
                 target_index=index,
             )
         )
+        # A parent can reach this label from either direction. Record only
+        # losses at the wire boundary, independently of the transitions.
+        if versions[index].projection.removed_fields or any(
+            child.loss == "declared" for _, child in render_route.projected.values()
+        ):
+            projection_losses.append("declared")
+        elif render_route.projected or (
+            versions[index].wire_model_kind == "explicit" and _drops_fields(render_plans[-1])
+        ):
+            projection_losses.append("inferred")
+        else:
+            projection_losses.append(None)
     return _PlanningCatalog(
         inventory=inventory,
         validation_plans=tuple(reversed(validation_plans)),
         render_plans=tuple(reversed(render_plans)),
+        projection_losses=tuple(reversed(projection_losses)),
     )
 
 
@@ -220,7 +279,7 @@ def _edge_steps(
     *,
     operation: Literal["validate", "render"],
     ordinal: int,
-) -> tuple[PlanStep, ...]:
+) -> tuple[tuple[_NestedStep, ...], PlanStep]:
     kind: StepKind
     semantics: StepSemantics
     identity: tuple[str, ...]
@@ -234,7 +293,7 @@ def _edge_steps(
         kind = "custom_transition" if edge.downgrade_kind == "unavailable" else edge.downgrade_kind
         semantics = edge.downgrade_semantics
         identity = (edge.downgrade_kind, edge.downgrade_semantics)
-    return (
+    children = (
         *_nested_steps(
             family,
             nested,
@@ -251,6 +310,9 @@ def _edge_steps(
             parent_target_version=target,
             edge_ordinal=ordinal,
         ),
+    )
+    return (
+        children,
         _step(
             family,
             operation=operation,
@@ -495,6 +557,97 @@ def _build_render_plan(
     )
 
 
+def _drops_fields(plan: ConversionPlan) -> bool:
+    return any(step.kind == "projection" and step.semantics == "lossy" for step in plan.steps)
+
+
+def _child_projection_loss(
+    route: _CompiledNestedFamily | _CompiledDecoratorNestedFamily,
+    child: _CompiledFamily,
+    target: str,
+    first_parent_index: int,
+) -> _ProjectionLoss:
+    index = child.index(target)
+    loss = child.catalog.projection_losses[index]
+    if loss != "inferred" or isinstance(route, _CompiledDecoratorNestedFamily):
+        # Decorator routes use matching labels. A declared removal always
+        # applies at its target, even if callbacks ran along the way.
+        return loss
+
+    # A child can go past the target and return via a custom transition
+    # that repacks a field into another key. Inference for an explicit
+    # body requires implicit transitions over the entire visited interval.
+    first = min(child.index(label) for _, label in route.versions[first_parent_index:])
+    if first == index:
+        return loss
+    if any(edge.downgrade_kind != "implicit_identity" for edge in child.transitions[first:index]):
+        return None
+    if _drops_fields(child.catalog.render_plans[index]) or any(
+        _child_projection_loss(
+            nested, nested.family._compiled_family(), nested.child_label(target), first
+        )
+        for nested in child.nested
+    ):
+        return loss
+    return None
+
+
+def _nested_step(
+    family: SchemaFamily[Any],
+    declarations: tuple[_CompiledNestedFamily | _CompiledDecoratorNestedFamily, ...],
+    *,
+    operation: Literal["validate", "render"],
+    source_version: str,
+    target_version: str,
+    path: tuple[str, ...],
+    ordinal: int,
+    identity_details: tuple[str, ...],
+) -> _NestedStep:
+    children = tuple(declaration.family._compiled_family() for declaration in declarations)
+    first = children[0]
+    direction: Literal["upgrade", "downgrade"] = (
+        "upgrade" if first.index(source_version) < first.index(target_version) else "downgrade"
+    )
+    semantics = _aggregate_semantics(
+        tuple(
+            _nested_route_semantics(
+                child,
+                operation=operation,
+                source_version=source_version,
+                target_version=target_version,
+            )
+            for child in children
+        )
+    )
+
+    def build(value: StepSemantics) -> PlanStep:
+        return _step(
+            family,
+            operation=operation,
+            direction=direction,
+            kind="nested",
+            source_version=source_version,
+            target_version=target_version,
+            schema_path=_schema_path(path),
+            semantics=value,
+            ordinal=ordinal,
+            identity_details=identity_details,
+            conditional=True,
+        )
+
+    transition = build(semantics)
+    loss: _ProjectionLoss = None
+    if operation == "render":
+        for route, child in zip(declarations, children, strict=True):
+            loss = _child_projection_loss(route, child, target_version, ordinal) or loss
+            if loss == "declared":
+                break
+    projected = transition
+    if loss is not None and semantics not in ("lossy", "unavailable"):
+        projected = build("lossy")
+    return _NestedStep(transition, projected, loss)
+
+
 def _nested_steps(
     family: SchemaFamily[Any],
     nested: tuple[_CompiledNestedFamily, ...],
@@ -503,34 +656,22 @@ def _nested_steps(
     parent_source_version: str,
     parent_target_version: str,
     edge_ordinal: int,
-) -> tuple[PlanStep, ...]:
-    steps: list[PlanStep] = []
+) -> tuple[_NestedStep, ...]:
+    steps: list[_NestedStep] = []
     for nested_ordinal, declaration in enumerate(nested):
         source_version = declaration.child_label(parent_source_version)
         target_version = declaration.child_label(parent_target_version)
         if source_version == target_version:
             continue
         child = declaration.family
-        child_compiled = child._compiled_family()
-        direction: Literal["upgrade", "downgrade"] = (
-            "upgrade"
-            if child_compiled.index(source_version) < child_compiled.index(target_version)
-            else "downgrade"
-        )
         steps.append(
-            _step(
+            _nested_step(
                 family,
+                (declaration,),
                 operation=operation,
-                direction=direction,
-                kind="nested",
                 source_version=source_version,
                 target_version=target_version,
-                schema_path=_schema_path(declaration.path),
-                semantics=_nested_route_semantics(
-                    child_compiled,
-                    source_version=source_version,
-                    target_version=target_version,
-                ),
+                path=declaration.path,
                 ordinal=edge_ordinal,
                 identity_details=(
                     child.model.__module__,
@@ -541,7 +682,6 @@ def _nested_steps(
                     str(nested_ordinal),
                     "conditional",
                 ),
-                conditional=True,
             )
         )
     return tuple(steps)
@@ -555,28 +695,10 @@ def _decorator_nested_steps(
     parent_source_version: str,
     parent_target_version: str,
     edge_ordinal: int,
-) -> tuple[PlanStep, ...]:
-    steps: list[PlanStep] = []
+) -> tuple[_NestedStep, ...]:
+    steps: list[_NestedStep] = []
     for site_ordinal, declarations in enumerate(_decorator_nested_sites(nested)):
         first = declarations[0]
-        source_version = first.child_label(parent_source_version)
-        target_version = first.child_label(parent_target_version)
-        semantics = _aggregate_semantics(
-            tuple(
-                _nested_route_semantics(
-                    declaration.family._compiled_family(),
-                    source_version=source_version,
-                    target_version=target_version,
-                )
-                for declaration in declarations
-            )
-        )
-        child_compiled = first.family._compiled_family()
-        direction: Literal["upgrade", "downgrade"] = (
-            "upgrade"
-            if child_compiled.index(source_version) < child_compiled.index(target_version)
-            else "downgrade"
-        )
         identity = tuple(
             component
             for declaration in declarations
@@ -586,15 +708,13 @@ def _decorator_nested_steps(
             )
         )
         steps.append(
-            _step(
+            _nested_step(
                 family,
+                declarations,
                 operation=operation,
-                direction=direction,
-                kind="nested",
-                source_version=source_version,
-                target_version=target_version,
-                schema_path=_schema_path(first.path),
-                semantics=semantics,
+                source_version=first.child_label(parent_source_version),
+                target_version=first.child_label(parent_target_version),
+                path=first.path,
                 ordinal=edge_ordinal,
                 identity_details=(
                     "decorator",
@@ -604,7 +724,6 @@ def _decorator_nested_steps(
                     *identity,
                     "conditional",
                 ),
-                conditional=True,
             )
         )
     return tuple(steps)
@@ -636,6 +755,7 @@ def _aggregate_semantics(values: tuple[StepSemantics, ...]) -> StepSemantics:
 def _nested_route_semantics(
     compiled: _CompiledFamily,
     *,
+    operation: Literal["validate", "render"],
     source_version: str,
     target_version: str,
 ) -> StepSemantics:
@@ -650,6 +770,7 @@ def _nested_route_semantics(
                 _nested_route_risks(
                     compiled.nested,
                     compiled.decorator_nested,
+                    operation=operation,
                     parent_source_version=transition.source,
                     parent_target_version=transition.target,
                 )
@@ -665,17 +786,15 @@ def _nested_route_semantics(
                 _nested_route_risks(
                     compiled.nested,
                     compiled.decorator_nested,
+                    operation=operation,
                     parent_source_version=transition.target,
                     parent_target_version=transition.source,
                 )
             )
             risks.append(transition.downgrade_semantics)
-        # Reuse the child's target projection, separate from transition risks
-        # above because a nested route can start at an intermediate version.
-        if any(
-            step.kind == "projection" and step.semantics == "lossy"
-            for step in compiled.catalog.render_plans[target_index].steps
-        ):
+        # Keep the documented child downgrade description on validation.
+        # Render steps account for projections only at the final wire boundary.
+        if operation == "validate" and _drops_fields(compiled.catalog.render_plans[target_index]):
             risks.append("lossy")
         default = "exact"
 
@@ -690,6 +809,7 @@ def _nested_route_risks(
     nested: tuple[_CompiledNestedFamily, ...],
     decorator_nested: tuple[_CompiledDecoratorNestedFamily, ...],
     *,
+    operation: Literal["validate", "render"],
     parent_source_version: str,
     parent_target_version: str,
 ) -> tuple[StepSemantics, ...]:
@@ -701,6 +821,7 @@ def _nested_route_risks(
             continue
         semantics = _nested_route_semantics(
             declaration.family._compiled_family(),
+            operation=operation,
             source_version=source_version,
             target_version=target_version,
         )
@@ -711,6 +832,7 @@ def _nested_route_risks(
             tuple(
                 _nested_route_semantics(
                     declaration.family._compiled_family(),
+                    operation=operation,
                     source_version=declaration.child_label(parent_source_version),
                     target_version=declaration.child_label(parent_target_version),
                 )

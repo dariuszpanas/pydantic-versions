@@ -201,6 +201,19 @@ plan before any parent or child downgrade callable runs, even if the particular
 payload would omit that optional path or use an empty collection. `conditional`
 describes execution, not a way to weaken compatibility preflight.
 
+When a parent render changes a child's version more than once, each
+transition contributes its declared semantics. Only the final child wire
+shape contributes field removals. For example, a child might move from
+`current` to `old` and then forward to `middle`. If only `middle` removes a
+field, the last nested step reports `lossy` even though it is an upgrade.
+If only `old` removes that field, the intermediate label alone causes no
+loss. A lossy downgrade callback on the way to `old` still counts.
+
+For an explicit historical body, inference of dropped fields requires
+implicit transitions throughout the visited child route and its ancestors.
+Custom callbacks can encode a value under another key. Declared field
+removals and declared callback losses still apply.
+
 Custom downgrade declarations are fully supported. When an explicit downgrade is
 declared on a `VersionTransition`, rendering a historical schema will execute the
 downgrade logic in reverse edge order.
