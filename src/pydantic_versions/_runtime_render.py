@@ -487,9 +487,17 @@ def _native_default_schema(value: Any, definitions: list[core_schema.CoreSchema]
         return tuple(_native_default_schema(item, definitions) for item in value)
     if not isinstance(value, dict):
         return value
-    if value.get("type") in ("model", "typed-dict", "dataclass", "definition-ref"):
+    if value.get("type") in (
+        "model",
+        "typed-dict",
+        "dataclass",
+        "definition-ref",
+        "union",
+        "tagged-union",
+    ):
         # Preserve Pydantic's own name/alias policy at the nested boundary.
-        # An inline validator would inherit by_name=True from its parent.
+        # Keep a union together so the same validator scores all its arms
+        # using their field counts and exactness.
         schema = cast(core_schema.CoreSchema, value)
         if definitions:
             schema = core_schema.definitions_schema(schema, definitions)
