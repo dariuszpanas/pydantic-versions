@@ -240,6 +240,19 @@ Python-value contract rather than a serialized JSON shape:
 - fields omitted by `Field(exclude=True)` or `exclude_if`, historical removals,
   allowed extras, and subclass-only fields are not transition input.
 
+Pydantic resolves validation aliases when it reads the original input. Once
+validated, each value belongs to its declared field name. For example, if
+`price` accepts the alias `cost` and `cost` accepts the alias `price`, an input
+of `{"price": 10, "cost": 20}` gives the transition
+`{"price": 20, "cost": 10}`. The runtime keeps those values separate even
+when a validation path starts with a declared name. Rendering with
+`by_alias=True` still uses the target's serialization aliases.
+
+The same rule applies when projecting a nested model default. If overlapping
+aliases would require bypassing a custom constructor or post-init hook,
+compilation raises `UnsupportedWireModelError`. Make the child a required
+field or define the default on an explicit parent wire model.
+
 The same rules apply while validating old input forward and while rendering
 current data backward. JSON conversion occurs only after the selected target
 model has validated the completed transition payload. Pydantic's selected

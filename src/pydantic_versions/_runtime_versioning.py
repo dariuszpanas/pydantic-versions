@@ -50,7 +50,7 @@ type _CanonicalMappingCopy = Callable[
 class _CompiledFieldAliasPlan:
     name: str
     mapped_aliases: tuple[tuple[str | int, ...], ...]
-    source_path: tuple[str | int, ...] | None
+    shared_input: bool
     has_nested_path: bool = False
 
 
@@ -386,30 +386,39 @@ def _model_alias_plans(model_cls: type[BaseModel]) -> tuple[_CompiledFieldAliasP
     cached = _MODEL_ALIAS_PLANS.get(model_cls)
     if cached is not None and cached[0] == schema_id:
         return cached[1]
-    plans: list[_CompiledFieldAliasPlan] = []
+    aliases: dict[str, tuple[tuple[str | int, ...], ...]] = {}
+    seen: set[tuple[str | int, ...]] = set()
+    prefixes: set[tuple[str | int, ...]] = set()
+    shared: set[tuple[str | int, ...]] = set()
     for name, field_info in model_cls.model_fields.items():
         alias_paths = _alias_paths(
             field_info.validation_alias,
             fallback=field_info.alias,
         )
+        # A validated field already owns its canonical slot. Never consume it
+        # as a sibling's alias or turn its value into its own alias envelope.
         mapped_aliases = tuple(
-            path for path in alias_paths if path and not (len(path) == 1 and path[0] == name)
+            path for path in alias_paths if path and path[0] not in model_cls.model_fields
         )
         if not mapped_aliases:
             continue
-        source_path = _next_alias_path(field_info)
-        has_nested_path = any(len(path) > 1 for path in mapped_aliases) or (
-            source_path is not None and len(source_path) > 1
+        aliases[name] = mapped_aliases
+        shared.update(seen.intersection(mapped_aliases))
+        seen.update(mapped_aliases)
+        for path in mapped_aliases:
+            prefixes.update(path[:i] for i in range(1, len(path)))
+    # Writing an alias container would also supply or overwrite any alias
+    # beneath it. Sibling paths with distinct leaves can still share a root.
+    shared.update(seen.intersection(prefixes))
+    compiled_plans = tuple(
+        _CompiledFieldAliasPlan(
+            name=name,
+            mapped_aliases=paths,
+            shared_input=any(paths[0][:i] in shared for i in range(1, len(paths[0]) + 1)),
+            has_nested_path=any(len(path) > 1 for path in paths),
         )
-        plans.append(
-            _CompiledFieldAliasPlan(
-                name=name,
-                mapped_aliases=mapped_aliases,
-                source_path=source_path,
-                has_nested_path=has_nested_path,
-            )
-        )
-    compiled_plans = tuple(plans)
+        for name, paths in aliases.items()
+    )
     _MODEL_ALIAS_PLANS[model_cls] = (schema_id, compiled_plans)
     return compiled_plans
 
@@ -446,19 +455,16 @@ def _normalize_payload_field_aliases(
         name = plan.name
         if name in normalized:
             mapped_aliases = plan.mapped_aliases
-            if prefer_aliases:
-                value = normalized[name]
-                for alias_path in mapped_aliases:
-                    _remove_payload_path(normalized, alias_path)
-                _set_payload_path(normalized, mapped_aliases[0], value)
-                normalized.pop(name, None)
-                continue
-
             for alias_path in mapped_aliases:
                 _remove_payload_path(normalized, alias_path)
+            # Two fields may share a validation alias, including a fallback
+            # choice. Keep their independent values under their Python names.
+            if prefer_aliases and not plan.shared_input:
+                if _set_payload_path(normalized, mapped_aliases[0], normalized[name]):
+                    del normalized[name]
             continue
-        source_path = plan.source_path
-        if source_path is not None and _path_has_payload(normalized, source_path):
+        source_path = plan.mapped_aliases[0]
+        if _path_has_payload(normalized, source_path):
             value = _get_payload_path(normalized, source_path)
             _remove_payload_path(normalized, source_path)
             normalized[name] = value
@@ -544,17 +550,6 @@ def _alias_paths(
     return ()
 
 
-def _next_alias_path(field_info: Any) -> tuple[Any, ...] | None:
-    paths = _alias_paths(
-        field_info.validation_alias,
-        fallback=field_info.alias,
-    )
-    for path in paths:
-        if path:
-            return path
-    return None
-
-
 def _path_has_payload(payload: Mapping[Any, Any], path: tuple[Any, ...]) -> bool:
     current: Any = payload
     for part in path:
@@ -591,7 +586,7 @@ def _remove_payload_path(payload: dict[str, Any], path: tuple[Any, ...]) -> None
                 parent.pop(part, None)
 
 
-def _set_payload_path(payload: dict[str, Any], path: tuple[Any, ...], value: Any) -> None:
+def _set_payload_path(payload: dict[str, Any], path: tuple[Any, ...], value: Any) -> bool:
     current = payload
     for part in path[:-1]:
         next_value = current.get(part)
@@ -599,9 +594,10 @@ def _set_payload_path(payload: dict[str, Any], path: tuple[Any, ...], value: Any
             next_value = {}
             current[part] = next_value
         elif not isinstance(next_value, dict):
-            return
+            return False
         current = next_value
     current[path[-1]] = value
+    return True
 
 
 def _model_metadata_field_name(compiled: _CompiledFamily) -> str:
@@ -623,27 +619,21 @@ def _to_version_names(
     tracked_container_ids: set[int] | None = None,
     mapping_copy: _CanonicalMappingCopy | None = None,
 ) -> dict[str, Any]:
-    normalized = _normalize_payload_field_aliases(
+    # Resolve structural changes first. A target alias can legitimately
+    # coincide with an old canonical name that still needs to be moved.
+    removed = version.projection.removed_fields
+    renamed = version.projection.renamed_fields
+    versioned = dict(payload) if removed or renamed else payload
+    for current_name in removed:
+        versioned.pop(current_name, None)
+    for current_name, _ in renamed:
+        versioned.pop(current_name, None)
+    for current_name, version_name in renamed:
+        if current_name in payload:
+            versioned[version_name] = payload[current_name]
+    return _normalize_payload_field_aliases(
         version.model,
-        payload,
+        versioned,
         tracked_container_ids=tracked_container_ids,
         mapping_copy=mapping_copy,
     )
-    removed = version.projection.removed_fields
-    renamed = version.projection.renamed_fields
-    if not removed and not renamed:
-        return normalized
-    versioned = dict(normalized)
-    for current_name in removed:
-        versioned.pop(current_name, None)
-    if not renamed:
-        return versioned
-    original = dict(normalized)
-    renamed_values: dict[str, Any] = {}
-    for current_name, version_name in renamed:
-        if current_name in original:
-            renamed_values[version_name] = original[current_name]
-    for current_name, _ in renamed:
-        versioned.pop(current_name, None)
-    versioned.update(renamed_values)
-    return versioned

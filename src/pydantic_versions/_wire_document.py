@@ -12,7 +12,7 @@ from pydantic import (
     GetJsonSchemaHandler,
     create_model,
 )
-from pydantic_core import CoreSchema, PydanticUndefined, core_schema
+from pydantic_core import CoreSchema, core_schema
 
 from pydantic_versions._compiler import _generated_model_name, _VersionProjection
 from pydantic_versions._wire_contract import (
@@ -41,6 +41,7 @@ def _build_family_document_adapter(
     metadata = cast(Any, family.version_metadata)
     label = projection.label
     metadata_path = metadata.path
+    metadata_root = metadata_path if isinstance(metadata_path, str) else metadata_path[0]
     adapter_config = dict(body_model.model_config)
     # The exact body schema remains the sole owner of materialized aliases and
     # JSON Schema callbacks. Replaying these while create_model builds the
@@ -115,7 +116,6 @@ def _build_family_document_adapter(
             return super().__getattribute__(name)
 
         def _replace_document_adapter_state(self, adapter: BaseModel) -> None:
-            metadata_root = metadata_path if isinstance(metadata_path, str) else metadata_path[0]
             existing_metadata = self.__dict__.get(metadata_root, _MISSING)
             if existing_metadata is not _MISSING:
                 adapter.__dict__[metadata_root] = existing_metadata
@@ -145,23 +145,14 @@ def _build_family_document_adapter(
                     f"return an instance of {_model_display(body_model)!r}"
                 )
                 raise ValueError(msg)
-            values = {name: body.__dict__.get(name, PydanticUndefined) for name in body_fields}
-            extras = body.__pydantic_extra__
-            if isinstance(extras, Mapping):
-                values.update(
-                    (name, value)
-                    for name, value in extras.items()
-                    if name not in body_model.model_fields
-                )
-            adapter = super().model_construct(
-                _fields_set=set(body.model_fields_set),
-                **values,
+            # The body has already resolved aliases and defaults. model_construct
+            # would read canonical names as aliases again and could replay factories.
+            values = {name: body.__dict__[name] for name in body_fields if name in body.__dict__}
+            values[metadata_root] = cls.model_fields[metadata_root].get_default(
+                call_default_factory=True,
             )
-            # model_construct fills facade defaults. Preserve the exact body
-            # state after supported deletion rather than resurrecting fields.
-            for name in body_fields:
-                if name not in body.__dict__:
-                    adapter.__dict__.pop(name, None)
+            adapter = object.__new__(cls)
+            object.__setattr__(adapter, "__dict__", values)
             object.__setattr__(adapter, "__pydantic_fields_set__", body.__pydantic_fields_set__)
             object.__setattr__(adapter, "__pydantic_extra__", body.__pydantic_extra__)
             object.__setattr__(adapter, "__pydantic_private__", body.__pydantic_private__)
@@ -186,9 +177,6 @@ def _build_family_document_adapter(
             )
             body_fields_set = None if _fields_set is None else set(_fields_set)
             if body_fields_set is not None:
-                metadata_root = (
-                    metadata_path if isinstance(metadata_path, str) else metadata_path[0]
-                )
                 body_fields_set.discard(metadata_root)
             body = body_model.model_construct(
                 _fields_set=body_fields_set,
@@ -339,9 +327,6 @@ def _build_family_document_adapter(
             )
             body_private = name in body_model.__private_attributes__
             if isinstance(body, body_model) and (not name.startswith("_") or body_private):
-                metadata_root = (
-                    metadata_path if isinstance(metadata_path, str) else metadata_path[0]
-                )
                 if name == metadata_root:
                     _copy_without_document_metadata(
                         {name: value},
@@ -366,9 +351,6 @@ def _build_family_document_adapter(
                 "_FamilyDocumentAdapterBase__document_body",
             )
             if isinstance(body, body_model):
-                metadata_root = (
-                    metadata_path if isinstance(metadata_path, str) else metadata_path[0]
-                )
                 if name == metadata_root:
                     msg = f"Family-owned version metadata for {family.name!r} cannot be deleted"
                     raise AttributeError(msg)
@@ -407,12 +389,8 @@ def _build_family_document_adapter(
                 )
             copied = body.model_copy(update=body_update, deep=deep)
             adapter = type(self)._from_document_body(copied)
-            if not deep:
-                metadata_root = (
-                    metadata_path if isinstance(metadata_path, str) else metadata_path[0]
-                )
-                if metadata_root in self.__dict__:
-                    adapter.__dict__[metadata_root] = self.__dict__[metadata_root]
+            if not deep and metadata_root in self.__dict__:
+                adapter.__dict__[metadata_root] = self.__dict__[metadata_root]
             return adapter
 
         def __copy__(self) -> Self:
@@ -445,7 +423,6 @@ def _build_family_document_adapter(
                 "_FamilyDocumentAdapterBase__document_body",
             )
             copied = type(self)._from_document_body(deepcopy(body, memo))
-            metadata_root = metadata_path if isinstance(metadata_path, str) else metadata_path[0]
             if metadata_root in self.__dict__:
                 copied.__dict__[metadata_root] = deepcopy(
                     self.__dict__[metadata_root],
